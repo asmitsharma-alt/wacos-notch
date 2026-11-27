@@ -22,15 +22,18 @@ constexpr UINT ToastMessage = WM_APP + 2;
 constexpr UINT EndpointChanged = WM_APP + 3;
 constexpr UINT VolumeChanged = WM_APP + 4;
 constexpr UINT TrayId = 1;
+constexpr int ToggleVisibilityHotkey = 1;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
-                   Hover, Volume, Notifications, ShowLyrics, StartWithWindows, HideOff, Hide10, Hide20, HideCustom, Exit };
+                   Hover, Volume, Notifications, ShowLyrics, StartWithWindows, HideOff, Hide10, Hide20, HideCustom,
+                   ToggleVisibility, Exit };
 
 HWND host;
 std::wstring config;
 bool locked;
 bool capsHeld;
+bool visibilityHotkeyRegistered;
 HHOOK keyboard;
 winrt::com_ptr<IMMDeviceEnumerator> audio;
 winrt::com_ptr<IAudioEndpointVolume> endpoint;
@@ -255,7 +258,7 @@ void ShowMenu(HWND owner) {
     add(Golden, L"Golden Gate", liquid::Golden());
     add(Leopard, L"Leopard", liquid::Leopard());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"1") == L"1");
+    add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"0") == L"1");
     int autoHide = ilha::AutoHideSeconds();
     if (HMENU hide = CreatePopupMenu()) {
         auto delay = [&](UINT command, const wchar_t* label, bool selected) {
@@ -275,6 +278,7 @@ void ShowMenu(HWND owner) {
     bool startsWithWindows = StartsWithWindows();
     add(StartWithWindows, L"Start with &Windows", startsWithWindows);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    add(ToggleVisibility, visibilityHotkeyRegistered ? L"Show / hide notch\tCtrl+Alt+N" : L"Show / hide notch");
     add(Exit, L"Exit");
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -291,7 +295,7 @@ void ShowMenu(HWND owner) {
     case Tahoe: SetTheme(true, false, false); break;
     case Golden: SetTheme(true, true, false); break;
     case Leopard: SetTheme(false, false, true); break;
-    case Hover: toggle(L"ilha_passar"); break;
+    case Hover: Set(L"ilha_passar", shell::Setting(L"ilha_passar", L"0") == L"1" ? L"0" : L"1"); break;
     case Volume: toggle(L"ilha_volume"); break;
     case Notifications: toggle(L"ilha_notificacoes"); break;
     case ShowLyrics: toggle(L"lyrics"); break;
@@ -309,6 +313,7 @@ void ShowMenu(HWND owner) {
         if (!SetStartWithWindows(!startsWithWindows))
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
         return;
+    case ToggleVisibility: ilha::ToggleVisibility(); return;
     case Exit: PostMessageW(owner, WM_CLOSE, 0, 0); return;
     default: return;
     }
@@ -317,6 +322,9 @@ void ShowMenu(HWND owner) {
 
 LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
+    case WM_HOTKEY:
+        if (w == ToggleVisibilityHotkey) { ilha::ToggleVisibility(); return 0; }
+        break;
     case WM_TIMER:
         ilha::SetFullscreen(locked);
         if ((!watchDevices || !watchVolume) && GetTickCount64() >= nextAudioCheck) BindAudio();
@@ -340,6 +348,7 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
+        if (visibilityHotkeyRegistered) UnregisterHotKey(window, ToggleVisibilityHotkey);
         DisconnectVolume();
         if (watchDevices) audio->UnregisterEndpointNotificationCallback(audioEvents.as<IMMNotificationClient>().get());
         WTSUnRegisterSessionNotification(window);
@@ -478,6 +487,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, L"Could not initialize the notch window.", L"WacOS Notch", MB_OK | MB_ICONERROR);
         return 1;
     }
+    visibilityHotkeyRegistered = RegisterHotKey(host, ToggleVisibilityHotkey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N') != FALSE;
+    if (!visibilityHotkeyRegistered) Log(L"Could not register Ctrl+Alt+N (%lu)", GetLastError());
     UpdateTrayIcon(NIM_ADD);
     WTSRegisterSessionNotification(host, NOTIFY_FOR_THIS_SESSION);
     keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, CapsHook, instance, 0);

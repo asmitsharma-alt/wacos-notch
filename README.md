@@ -1,21 +1,29 @@
 # WacOS Notch for Windows
 
-WacOS Notch brings WacOS’s Dynamic Island to Windows 11 as a standalone app. The overlay sits at the top of the primary display and expands when you hover or click. It uses the original Win32, Direct2D, and DirectComposition code and runs alongside the Windows taskbar.
+WacOS Notch brings WacOS’s Dynamic Island to Windows 11 as a standalone app. The overlay sits at the top of the primary display and expands when you click it. It uses the original Win32, Direct2D, and DirectComposition code and runs alongside the Windows taskbar.
 
-![WacOS Notch expanded on the Timer tab against a solid backdrop](docs/notch.png)
+<img src="docs/notch.png" alt="Expanded WacOS Notch player with demo album art, a synced lyric line, and playback controls" width="440">
 
 ## Install
 
 Download and run `WacOSNotch-Setup-x64.exe`. The installer creates a Start menu shortcut for your Windows account and runs without administrator rights. To uninstall, open **Settings → Apps → Installed apps → WacOS Notch**. [Latest release](https://github.com/asmitsharma-alt/wacos-notch/releases/latest)
 
-## Use the notch
+## Features
 
-- Hover or click to open the notch. The tabs include media playback, timer presets, clipboard history, a drag-and-drop file shelf, and system graphs.
-- Timed lyrics follow playback between the album cover and visualizer, using the same color as the visualizer. The notch can widen for lyrics while keeping its usual height. Scroll over the lyrics in the expanded player when only plain text is available.
-- Use the tray icon or the notch’s gear to switch between Notch, Pill, and Activity only, choose a WacOS theme, or exit.
-- Choose **Auto-hide** in the tray or gear menu to hide after 10 seconds, 20 seconds, or a custom delay without touching the notch. Move the pointer to the top edge where the notch was to bring it back. This also works while a song is playing.
+- Press **Ctrl+Alt+N** from any app or choose **Show / hide notch** from the tray menu. A manually hidden notch stays hidden until you toggle it again. Showing it restarts your Auto-hide delay.
+- Click the notch to expand it. Enable **Open on hover** in the tray or gear menu if you prefer. The tabs include media playback, timer presets, clipboard history, a drag-and-drop file shelf, and system graphs.
+- Choose **Auto-hide** in the tray or gear menu to hide the notch after 10 seconds, 20 seconds, or a custom delay of inactivity, even during playback. Move the pointer to the top-center edge or press **Ctrl+Alt+N** to show it again.
+- Use the tray icon or the notch’s gear to switch between **Notch**, **Pill**, and **Activity only**, choose a theme, or exit.
 - Select **Start with Windows** in the same menu to launch WacOS Notch when you sign in. Select it again to turn startup off.
 - Volume changes, Caps Lock, downloads, and supported privacy events can appear in the notch. Windows notification previews depend on notification access and may be unavailable to an unpackaged desktop app.
+
+## Lyrics
+
+<img src="docs/notch-lyrics-compact.png" alt="Compact WacOS Notch with demo album art, a synced lyric line, and the audio visualizer" width="300">
+
+- Synced lyrics follow playback in both the compact notch and the expanded player. The lyric line sits between the album art and the visualizer and uses the visualizer’s color. The notch can widen to fit the line.
+- A synced line appears when playback reaches its timestamp. If the service returns plain lyrics, open the player and scroll over the lyric line to read them.
+- **Show lyrics (LRCLIB)** in the tray or gear menu controls lookups. WacOS Notch sends the track title and artist from the active Windows media session to LRCLIB, along with the album and duration when available. It caches recent results in memory. [LRCLIB API](https://lrclib.net/docs) · [LRCLIB source](https://github.com/tranxuanthang/lrclib)
 
 ## Build and run
 
@@ -31,8 +39,6 @@ To build the installer, compile [`installer/WacOSNotch.iss`](installer/WacOSNotc
 
 The app stores its settings and file shelf under `%LOCALAPPDATA%\StandaloneWacOSNotch`. The audio output shortcut opens Windows Sound settings.
 
-Lyric lookup uses the title and artist provided by the active Windows media session, plus the album and duration when available. The app sends those fields to LRCLIB and caches recent results in memory. You can turn lookups off in the tray or gear menu under **Show lyrics (LRCLIB)**. [LRCLIB API](https://lrclib.net/docs) · [LRCLIB source](https://github.com/tranxuanthang/lrclib)
-
 The executable uses Windows glyphs by default. For matching glyphs on a personal machine, set `WACOS_NOTCH_SYMBOLS` to the full path of the `icones\simbolos` folder in your own copy of the matching WacOS revision before launching. WacOS’s renderer picks SF Pro Text if it is already installed.
 
 ## Source map
@@ -42,7 +48,8 @@ The executable uses Windows glyphs by default. For matching glyphs on a personal
 | `src/shell/ilha.cpp` | Original notch layout, animation, rendering, player, timer, text clipboard, file shelf, system graphs, and activity previews. The standalone changes use the notch's own DPI, isolate shelf storage, load a Windows glyph fallback, and route media activation through the host. |
 | `src/shell/ui.cpp`, `anim.cpp`, `liquid.cpp` | Original Direct2D and DirectComposition rendering, animation clock, and theme effects. |
 | `src/shell/shell.h`, `src/comum/` | Shared declarations, typography, translations, icons, and theme helpers. |
-| `src/standalone.cpp` | Windows entry point, system tray, settings, fullscreen detection, volume and Caps Lock, notification listener, and app activation. |
+| `src/standalone.cpp` | Windows entry point, system tray, settings, global keyboard shortcut, fullscreen detection, volume and Caps Lock, notification listener, and app activation. |
+| `src/lyrics.cpp` | LRCLIB requests and parsing for synced and plain lyrics. |
 
 In WacOS, the shell starts the notch in `src/shell/main.cpp`. `src/shell/menubar.cpp` supplies the menu bar height, `src/shell/som.cpp` forwards volume events, `src/shell/notificacoes.cpp` forwards notification banners, and `src/ajustes/paginas.cpp` provides its settings page. The standalone host supplies those connections directly to Windows.
 
