@@ -150,7 +150,7 @@ lyrics::Lookup lyrics::Find(const Track& track) {
     if (!track.album.empty()) path += L"&album_name=" + Encode(track.album);
     if (track.seconds > 0 && track.seconds <= 3600) path += L"&duration=" + std::to_wstring(track.seconds);
 
-    HttpHandle session{WinHttpOpen(L"WacOS Notch v1.2.1 (https://github.com/asmitsharma-alt/wacos-notch)",
+    HttpHandle session{WinHttpOpen(L"WacOS Notch v1.2.3 (https://github.com/asmitsharma-alt/wacos-notch)",
                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
     if (!session || !WinHttpSetTimeouts(session, 2000, 2500, 2500, 3000)) return {};
     HttpHandle connection{WinHttpConnect(session, L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT, 0)};

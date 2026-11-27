@@ -43,6 +43,7 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -57,6 +58,7 @@ namespace {
 
 const UINT WM_IL_FRAME = WM_APP + 1, WM_IL_MEDIA = WM_APP + 2, WM_IL_CAPS = WM_APP + 3, WM_IL_PRIV = WM_APP + 4, WM_IL_DOWN = WM_APP + 5;
 const UINT_PTR TM_HOVER = 1, TM_LEAVE = 2, TM_PEEK = 3, TM_HUD = 4, TM_EQ = 5, TM_PAUSE = 6, TM_GONE = 7, TM_TICK = 8, TM_STATS = 9, TM_CAPS = 10;
+const UINT_PTR TM_TIMER_DONE = 11;
 
 enum Style { S_NOTCH, S_ILHA, S_AVISO };
 enum Mode { M_HIDDEN, M_IDLE, M_MEDIA, M_TIMER, M_HUD, M_PEEK, M_OPEN };
@@ -125,7 +127,9 @@ bool g_tRun, g_tPaused; double g_tEnd, g_tLeft, g_tTotal;  // ms (anim::Now); g_
 struct Media {
     bool has = false, playing = false, shuffle = false, canShuffle = false;
     std::wstring title, artist, aumid;
-    std::vector<BYTE> art; UINT aw = 0, ah = 0; unsigned artGen = 0;
+    std::shared_ptr<const std::vector<BYTE>> art;
+    UINT aw = 0, ah = 0;
+    unsigned artGen = 0;
     std::shared_ptr<const lyrics::Sheet> lyricSheet;
     D2D1_COLOR_F tint{ 1, 1, 1, 1 };
     double pos = 0, len = 0, start = 0, at = 0;
@@ -152,6 +156,10 @@ ID2D1Bitmap* g_art;
 IAudioMeterInformation* g_meter;
 double g_meterAt, g_eqFrame;
 float g_bars[4];
+float g_paintedBars[4];
+double g_lastMediaPaint;
+const std::wstring* g_paintedLyric;
+bool g_eqTimer, g_tickTimer, g_statsTimer;
 
 // ---- Transferência (só na memória) e Estante do aplicativo independente.
 std::deque<std::wstring> g_clips;
@@ -203,8 +211,9 @@ bool DecodeThumb(const winrt::Windows::Storage::Streams::IRandomAccessStreamWith
             if (SUCCEEDED(f->CreateDecoderFromStream(is, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr))) {
                 UINT fw = 0, fh = 0; fr->GetSize(&fw, &fh);
                 IWICBitmapSource* src = fr;
-                if (fw > 256 || fh > 256) {  // capa no máximo 256 px: menos memória e cópia
-                    float k = 256.f / std::max(fw, fh);
+                constexpr UINT maxArtwork = 192;  // the largest artwork slot is 40 DIPs
+                if (fw > maxArtwork || fh > maxArtwork) {
+                    float k = float(maxArtwork) / std::max(fw, fh);
                     if (SUCCEEDED(f->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(fr, std::max(1u, (UINT)(fw * k)), std::max(1u, (UINT)(fh * k)), WICBitmapInterpolationModeFant)))
                         src = sc;
                 }
@@ -324,8 +333,8 @@ winrt::Windows::Foundation::IAsyncAction LoadArtwork(
             {
                 std::lock_guard<std::mutex> lock(g_mmx);
                 if (cancel() || revision != g_artRevision || g_mRebind) co_return;
-                if (width == g_md.aw && height == g_md.ah && pixels == g_md.art) co_return;
-                g_md.art = std::move(pixels);
+                if (g_md.art && width == g_md.aw && height == g_md.ah && pixels == *g_md.art) co_return;
+                g_md.art = std::make_shared<const std::vector<BYTE>>(std::move(pixels));
                 g_md.aw = width;
                 g_md.ah = height;
                 g_md.tint = tint;
@@ -433,7 +442,7 @@ void MediaThread() {
                 out.ah = g_md.ah;
                 out.tint = g_md.tint;
             }
-            out.artGen = g_md.artGen + (changed && !g_md.art.empty());
+            out.artGen = g_md.artGen + (changed && g_md.art != nullptr);
             std::optional<lyrics::Track> lookup;
             if (g_lyricsEnabled && out.has && !out.artist.empty()) {
                 int seconds = out.len >= 1 && out.len <= 3600 ? static_cast<int>(std::lround(out.len)) : 0;
@@ -575,21 +584,22 @@ float Peak() {
     return p;
 }
 
-void StepBars() {
+bool StepBars() {
     double now = anim::Now();
     float dt = (float)std::clamp(now - g_eqFrame, 1.0, 100.0);
     g_eqFrame = now;
     float t = (float)(now / 1000.0);
     static const float freq[4] = { 7.3f, 9.1f, 5.7f, 8.3f }, ph[4] = { 0.3f, 1.9f, 3.1f, 4.4f };
-    float lvl = 0.18f;
-    if (g_m.playing) {
-        float p = Peak();
-        lvl = p > 0.002f ? std::clamp(0.45f + std::sqrt(p) * 0.8f, 0.f, 1.f) : 0.8f;  // sem medida: balanço calmo
-    }
+    float peak = g_m.playing ? Peak() : 0;
+    float level = peak > 0.002f ? std::clamp(0.45f + std::sqrt(peak) * 0.8f, 0.f, 1.f) : 0;
+    const float smoothing = 1 - std::exp(-dt / 70.f);
+    bool changed = false;
     for (int i = 0; i < 4; i++) {
-        float target = g_m.playing ? lvl * (0.4f + 0.6f * std::fabs(std::sin(t * freq[i] + ph[i]))) : 0.18f;
-        g_bars[i] += (target - g_bars[i]) * (1 - std::exp(-dt / 70.f));
+        float target = level > 0 ? level * (0.4f + 0.6f * std::fabs(std::sin(t * freq[i] + ph[i]))) : 0.18f;
+        g_bars[i] += (target - g_bars[i]) * smoothing;
+        changed |= std::abs(g_bars[i] - g_paintedBars[i]) >= 0.035f;
     }
+    return changed;
 }
 
 // ================= Sistema
@@ -651,6 +661,14 @@ std::wstring ShelfFile() {
 }
 
 void ShelfSave() {
+    for (auto it = g_shelfIcons.begin(); it != g_shelfIcons.end();) {
+        if (std::find(g_shelf.begin(), g_shelf.end(), it->first) == g_shelf.end()) {
+            if (it->second) it->second->Release();
+            it = g_shelfIcons.erase(it);
+        } else {
+            ++it;
+        }
+    }
     std::wstring s;
     for (auto& p : g_shelf) s += p + L"\r\n";
     FILE* f = nullptr;
@@ -868,17 +886,19 @@ Size SizeOf(Mode m) {
 }
 
 void UpdateTimers() {
-    bool eq = g_shown && g_m.has && (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) &&
+    auto watch = [](UINT_PTR id, UINT interval, bool enabled, bool& active) {
+        if (enabled == active) return;
+        if (enabled) active = SetTimer(g_wnd, id, interval, nullptr) != 0;
+        else { KillTimer(g_wnd, id); active = false; }
+    };
+    bool eq = !g_running && g_shown && g_m.has && (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) &&
               (g_m.playing || std::any_of(std::begin(g_bars), std::end(g_bars), [](float b) { return std::fabs(b - 0.18f) > 0.01f; }));
-    if (eq) SetTimer(g_wnd, TM_EQ, 33, nullptr); else KillTimer(g_wnd, TM_EQ);
-    bool tick = g_shown && g_tRun && (g_mode == M_TIMER || g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_TIMER));
-    if (g_tRun && !g_tPaused) SetTimer(g_wnd, TM_TICK, 250, nullptr);  // corre mesmo escondido: precisa avisar ao acabar
-    else KillTimer(g_wnd, TM_TICK);
-    (void)tick;
-    if (g_shown && g_mode == M_OPEN && g_tab == TAB_STATS) {
-        if (g_st.cpu.empty() && !g_lastKern) SampleStats();
-        SetTimer(g_wnd, TM_STATS, 1000, nullptr);
-    } else KillTimer(g_wnd, TM_STATS);
+    watch(TM_EQ, 42, eq, g_eqTimer);
+    bool showTimer = g_shown && (g_mode == M_TIMER || g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_TIMER));
+    watch(TM_TICK, 250, showTimer && g_tRun && !g_tPaused, g_tickTimer);
+    bool stats = g_shown && g_mode == M_OPEN && g_tab == TAB_STATS;
+    if (stats && !g_statsTimer && g_st.cpu.empty() && !g_lastKern) SampleStats();
+    watch(TM_STATS, 1000, stats, g_statsTimer);
 }
 
 void Place() {
@@ -899,6 +919,7 @@ void StartFrames() {
     if (g_running) return;
     g_running = true;
     g_frameAt = anim::Now();
+    UpdateTimers();
     ui::FrameClock(g_wnd, WM_IL_FRAME, true);
 }
 
@@ -959,12 +980,23 @@ void ShowHud(HudKind k, UINT ms) {
 
 // ---- timer
 double TimerLeft() { return !g_tRun ? 0 : g_tPaused ? g_tLeft : std::max(0.0, g_tEnd - anim::Now()); }
+
+void ScheduleTimerFinish() {
+    if (g_tRun && !g_tPaused) {
+        auto delay = static_cast<UINT>(std::clamp(std::ceil(TimerLeft()), 1.0, double(USER_TIMER_MAXIMUM)));
+        SetTimer(g_wnd, TM_TIMER_DONE, delay, nullptr);
+    } else {
+        KillTimer(g_wnd, TM_TIMER_DONE);
+    }
+}
+
 void TimerStart(double minutes) {
     g_tTotal = minutes * 60000; g_tEnd = anim::Now() + g_tTotal; g_tRun = true; g_tPaused = false;
+    ScheduleTimerFinish();
     Log(L"ilha: timer de %.0f min", minutes);
     Update();
 }
-void TimerStop() { g_tRun = g_tPaused = false; Update(); }
+void TimerStop() { g_tRun = g_tPaused = false; ScheduleTimerFinish(); Update(); }
 
 std::wstring Clock(double s) {
     int t = (int)std::max(0.0, std::ceil(s - 0.001));
@@ -1594,21 +1626,53 @@ void Paint() {
     if (g_m.artGen != g_artGenUi) {
         g_artGenUi = g_m.artGen;
         if (g_art) { g_art->Release(); g_art = nullptr; }
-        if (ID2D1DeviceContext* gdc = ui::Gpu()) g_art = ui::Bitmap(gdc, g_m.aw, g_m.ah, g_m.art);
+        if (g_m.art)
+            if (ID2D1DeviceContext* gdc = ui::Gpu()) g_art = ui::Bitmap(gdc, g_m.aw, g_m.ah, *g_m.art);
     }
     float sc = Sc();
-    auto* dc = ui::GpuBegin(g_s, (int)std::lround(WMAX * sc), (int)std::lround(HMAX * sc), sc);
+    // Keep one size for compact activity and one for the expanded player. Hold the larger
+    // buffer through the closing animation so the swap chain never follows the spring.
+    int compactHeight = (int)std::ceil(96 * sc);
+    bool tall = g_mode == M_OPEN || (g_running && g_s.h > compactHeight);
+    int height = tall ? (int)std::ceil(168 * sc) : compactHeight;
+    auto* dc = ui::GpuBegin(g_s, (int)std::lround(WMAX * sc), height, sc);
     if (!dc) return;
-    ID2D1SolidColorBrush* br = nullptr;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &br);
+    static winrt::com_ptr<ID2D1SolidColorBrush> brush;
+    if (!brush) dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), brush.put());
+    auto* br = brush.get();
     if (!br) { ui::GpuEnd(g_s); return; }
     D2D1_RECT_F p = ShapeRect();
     float alpha = std::clamp(g_a.x, 0.f, 1.f);
-    ID2D1Factory* f = nullptr; dc->GetFactory(&f);
-    ID2D1Geometry* geo = f ? Shape(f, p, std::max(0.f, g_rt.x), std::max(0.f, g_rb.x)) : nullptr;
-    float rad = std::min({ std::max(0.f, g_rb.x), (p.bottom - p.top) / 2, (p.right - p.left) / 2 });
     const bool pill = !Notch();
     const bool leoNotch = Notch() && g_theme == TH_LEOPARD;
+    struct GeometryCache {
+        D2D1_RECT_F bounds{};
+        float top = 0, bottom = 0;
+        bool pill = false, leopard = false;
+        winrt::com_ptr<ID2D1Geometry> body;
+        winrt::com_ptr<ID2D1PathGeometry> outline;
+    };
+    static GeometryCache geometry;
+    float top = std::max(0.f, g_rt.x), bottom = std::max(0.f, g_rb.x);
+    auto& b = geometry.bounds;
+    if (!geometry.body || p.left != b.left || p.right != b.right || p.top != b.top || p.bottom != b.bottom ||
+        top != geometry.top || bottom != geometry.bottom || pill != geometry.pill || leoNotch != geometry.leopard) {
+        winrt::com_ptr<ID2D1Factory> factory;
+        dc->GetFactory(factory.put());
+        geometry.bounds = p;
+        geometry.top = top;
+        geometry.bottom = bottom;
+        geometry.pill = pill;
+        geometry.leopard = leoNotch;
+        geometry.body = nullptr;
+        geometry.outline = nullptr;
+        if (factory) {
+            geometry.body.attach(Shape(factory.get(), p, top, bottom));
+            if (leoNotch) geometry.outline.attach(Outline(factory.get(), p, bottom));
+        }
+    }
+    auto* geo = geometry.body.get();
+    float rad = std::min({ bottom, (p.bottom - p.top) / 2, (p.right - p.left) / 2 });
     if (leoNotch && alpha > 0.01f && geo) {
         // sombra do Leopard embaixo do painel (os menus e HUDs do 10.5 têm sombra larga e macia)
         for (int i = 5; i >= 1; i--) {
@@ -1681,9 +1745,10 @@ void Paint() {
         float s = open ? 1.f : 0.92f + 0.08f * a;
         D2D1_RECT_F b = BoxOf(m);
         dc->SetTransform(D2D1::Matrix3x2F::Scale(s, s, { (b.left + b.right) / 2, b.top + (Notch() ? g_barPt / 2 : PILL_H / 2) }));
-        if (!open) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
+        bool fading = !open && a < 0.999f;
+        if (fading) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
         DrawContent(dc, br, m, tm);
-        if (!open) dc->PopLayer();
+        if (fading) dc->PopLayer();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
     };
     if (t < 70 && g_prev != M_OPEN) layer(g_prev, 1 - (float)(t / 70), 1e9);
@@ -1691,7 +1756,7 @@ void Paint() {
     g_hits.clear();
     float delay = g_mode == M_OPEN ? 0.f : (g_prev == M_OPEN || g_prev == M_PEEK) ? 110.f : 40.f;  // fechando: as asas voltam quando a forma pousa
     layer(g_mode, anim::EaseOut(std::clamp((float)((t - delay) / 200), 0.f, 1.f)), t);
-    ID2D1PathGeometry* line = leoNotch && f ? Outline(f, p, std::max(0.f, g_rb.x)) : nullptr;
+    auto* line = geometry.outline.get();
     if (line) {  // filete claro por dentro (metade do traço fica dentro do recorte)
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
         dc->DrawGeometry(line, br, 2);
@@ -1700,7 +1765,6 @@ void Paint() {
     if (line) {  // e o contorno escuro por fora, para o painel não sumir na barra clara
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.40f * alpha));
         dc->DrawGeometry(line, br, 1);
-        line->Release();
     }
     if (pill && alpha > 0.01f) {
         if (Glassy()) liquid::Rim(dc, p, rad, true, g_theme == TH_GOLDEN ? 1.f : 0.8f, 0.35f);
@@ -1709,11 +1773,13 @@ void Paint() {
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left + 0.5f, p.top + 0.5f, p.right - 0.5f, p.bottom - 0.5f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1);
         }
     }
-    if (geo) geo->Release();
-    if (f) f->Release();
-    br->Release();
     ui::GpuEnd(g_s);
     SetRegion();
+    if (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) {
+        std::copy(std::begin(g_bars), std::end(g_bars), std::begin(g_paintedBars));
+        g_paintedLyric = CurrentLyric(g_mode == M_OPEN);
+        g_lastMediaPaint = anim::Now();
+    }
 }
 
 void Frame() {
@@ -1733,11 +1799,13 @@ void Frame() {
     moving |= g_rb.Step(dt, resp, damp, 0.05f);
     moving |= g_a.Step(dt, 0.25f, 1.0f, 0.004f);
     moving |= now - g_modeAt < 320 || now - g_tabAt < 230;
-    if (g_mode == M_OPEN || g_mode == M_MEDIA) StepBars();
-    Paint();
+    if (g_m.has && (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME))) StepBars();
     if (!moving) {
         g_running = false;
         ui::FrameClock(g_wnd, WM_IL_FRAME, false);
+    }
+    Paint();
+    if (!moving) {
         if (g_mode == M_HIDDEN) {
             ShowWindow(g_wnd, SW_HIDE);
             g_shown = false;
@@ -1794,12 +1862,14 @@ void ClickHit(const Hit& h, D2D1_POINT_2F p) {
     case H_TPAUSE:
         if (g_tPaused) { g_tEnd = anim::Now() + g_tLeft; g_tPaused = false; }
         else { g_tLeft = TimerLeft(); g_tPaused = true; }
+        ScheduleTimerFinish();
         UpdateTimers();
         break;
     case H_TSTOP: TimerStop(); break;
     case H_TPLUS:
         if (g_tPaused) g_tLeft += 60000; else g_tEnd += 60000;
         g_tTotal = std::max(g_tTotal, TimerLeft());
+        ScheduleTimerFinish();
         break;
     case H_CLIP:
         if (h.arg < (int)g_clips.size()) { CopyText(g_clips[h.arg]); g_flashClip = h.arg; g_flashAt = anim::Now(); SetTimer(g_wnd, TM_TICK + 100, 1250, nullptr); }
@@ -1892,7 +1962,15 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_TIMER:
         switch (w) {
-        case TM_EQ: StepBars(); if (!g_running) Paint(); UpdateTimers(); break;
+        case TM_EQ: {
+            if (g_running || !g_eqTimer) break;
+            bool changed = StepBars();
+            bool expanded = g_mode == M_OPEN;
+            bool seekBarMoved = expanded && g_m.playing && g_m.len > 1 && anim::Now() - g_lastMediaPaint >= 150;
+            if (changed || seekBarMoved || CurrentLyric(expanded) != g_paintedLyric) Paint();
+            if (!g_m.playing) UpdateTimers();
+            break;
+        }
         case TM_HOVER: KillTimer(h, TM_HOVER); if (g_hoverIn && g_mode != M_OPEN && g_mode != M_PEEK) { g_openOn = true; Update(); } break;
         case TM_LEAVE: KillTimer(h, TM_LEAVE); if (!g_hoverIn && !g_dragIn) { Log(L"ilha: ponteiro saiu, fecha"); Close(); if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr); } break;
         case TM_PEEK: KillTimer(h, TM_PEEK); if (g_hoverIn && g_mode == M_PEEK) break; g_peekOn = false; g_peek = {}; Update(); break;
@@ -1908,9 +1986,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case TM_TICK + 100: KillTimer(h, w); g_flashClip = -1; if (!g_running) Paint(); break;
         case TM_TICK:
+            if (g_tickTimer && g_shown && !g_running) Paint();
+            break;
+        case TM_TIMER_DONE:
             if (g_tRun && !g_tPaused && TimerLeft() <= 0) {
                 g_tRun = false;
-                KillTimer(h, TM_TICK);
+                ScheduleTimerFinish();
                 shell::Sound(L"Glass");
                 Log(L"ilha: timer concluído");
                 if (g_on) {
@@ -1918,7 +1999,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     pk.glyph = 0xE916; pk.color = ORANGE;
                     ShowPeek(pk, 6000);
                 } else Update();
-            } else if (g_shown && !g_running) Paint();
+            } else ScheduleTimerFinish();
             break;
         }
         return 0;
@@ -2154,7 +2235,7 @@ void ApplyFull(bool on) {
     if (on) {
         // some na hora, sem animar: uma janela "sempre no topo" por cima do jogo/vídeo, mesmo esmaecendo, pode tirar o
         // jogo da tela cheia (o Shell já viu isso com o Fortnite e os banners)
-        KillTimer(g_wnd, TM_EQ); KillTimer(g_wnd, TM_HOVER); KillTimer(g_wnd, TM_LEAVE);
+        KillTimer(g_wnd, TM_HOVER); KillTimer(g_wnd, TM_LEAVE);
         if (g_running) { g_running = false; ui::FrameClock(g_wnd, WM_IL_FRAME, false); }
         ShowWindow(g_wnd, SW_HIDE);
         g_shown = false; g_rgn = {};

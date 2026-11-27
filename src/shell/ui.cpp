@@ -29,7 +29,6 @@ static bool HasFamily(const wchar_t* name) {
 }
 
 bool ui::Init() {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw))) return false;
     for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
     if (!HasFamily(L"Segoe Fluent Icons")) iconFamily = L"Segoe MDL2 Assets";
@@ -50,6 +49,7 @@ bool ui::Dark() {  // ajuste "tema": auto (segue o Windows), claro ou escuro
 float ui::Scale(HWND h) { return GetDpiForWindow(h) / 96.f; }
 
 ID2D1RenderTarget* ui::Begin(Surface& s, int w, int h, float scale) {
+    if (!d2d && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d))) return nullptr;
     w = std::max(w, 1); h = std::max(h, 1);
     if (s.w != w || s.h != h || !s.mem) {
         if (s.rt) { s.rt->Release(); s.rt = nullptr; }
@@ -160,10 +160,12 @@ ID2D1DeviceContext* ui::GpuBegin(GpuSurface& s, int w, int h, float scale) {
     } else if (s.w != w || s.h != h) {
         g_dc->SetTarget(nullptr);
         if (s.back) { s.back->Release(); s.back = nullptr; }
-        s.swap->ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, 0);
-        s.w = w; s.h = h;
+        HRESULT hr = s.swap->ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, 0);
+        if (SUCCEEDED(hr)) { s.w = w; s.h = h; }
+        else Log(L"erro: ResizeBuffers 0x%08X", (unsigned)hr);
         BindBack(s);
     }
+    if (!s.back) return nullptr;
     g_dc->SetTarget(s.back);
     g_dc->SetDpi(96 * scale, 96 * scale);
     g_dc->BeginDraw();

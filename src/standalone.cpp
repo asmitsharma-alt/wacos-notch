@@ -18,6 +18,8 @@
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT ToastMessage = WM_APP + 2;
+constexpr UINT EndpointChanged = WM_APP + 3;
+constexpr UINT VolumeChanged = WM_APP + 4;
 constexpr UINT TrayId = 1;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
@@ -32,9 +34,28 @@ HHOOK keyboard;
 winrt::com_ptr<IMMDeviceEnumerator> audio;
 winrt::com_ptr<IAudioEndpointVolume> endpoint;
 std::wstring audioId;
+bool watchDevices, watchVolume;
 float lastVolume = -1;
 BOOL lastMute;
 ULONGLONG nextAudioCheck;
+
+struct AudioEvents : winrt::implements<AudioEvents, IMMNotificationClient, IAudioEndpointVolumeCallback> {
+    explicit AudioEvents(HWND target) : window(target) {}
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) noexcept override {
+        if (flow == eRender && role == eConsole) PostMessageW(window, EndpointChanged, 0, 0);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA) noexcept override {
+        PostMessageW(window, VolumeChanged, 0, 0);
+        return S_OK;
+    }
+    HWND window;
+};
+winrt::com_ptr<AudioEvents> audioEvents;
 
 struct Toast { std::wstring app, title, text, id; };
 
@@ -128,28 +149,7 @@ void SetTheme(bool glass, bool golden, bool leopard) {
     Set(L"leopard", leopard ? L"1" : L"0");
 }
 
-void PollAudio() {
-    if (!audio) return;
-    auto now = GetTickCount64();
-    if (now >= nextAudioCheck) {
-        nextAudioCheck = now + 1500;
-        winrt::com_ptr<IMMDevice> device;
-        if (FAILED(audio->GetDefaultAudioEndpoint(eRender, eConsole, device.put()))) {
-            endpoint = nullptr;
-            audioId.clear();
-        } else {
-            PWSTR id = nullptr;
-            if (SUCCEEDED(device->GetId(&id))) {
-                if (audioId != id || !endpoint) {
-                    audioId = id;
-                    endpoint = nullptr;
-                    lastVolume = -1;
-                    device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
-                }
-                CoTaskMemFree(id);
-            }
-        }
-    }
+void ReadVolume() {
     float level;
     BOOL muted;
     if (!endpoint || FAILED(endpoint->GetMasterVolumeLevelScalar(&level)) || FAILED(endpoint->GetMute(&muted))) return;
@@ -157,6 +157,36 @@ void PollAudio() {
         ilha::Volume(muted ? 0.f : level, muted != FALSE);
     lastVolume = level;
     lastMute = muted;
+}
+
+void DisconnectVolume() {
+    if (watchVolume) endpoint->UnregisterControlChangeNotify(audioEvents.as<IAudioEndpointVolumeCallback>().get());
+    watchVolume = false;
+    endpoint = nullptr;
+    audioId.clear();
+    lastVolume = -1;
+}
+
+void BindAudio() {
+    if (!audio) return;
+    nextAudioCheck = GetTickCount64() + 1500;
+    winrt::com_ptr<IMMDevice> device;
+    if (FAILED(audio->GetDefaultAudioEndpoint(eRender, eConsole, device.put()))) {
+        DisconnectVolume();
+        return;
+    }
+    PWSTR id = nullptr;
+    if (FAILED(device->GetId(&id))) return;
+    std::wstring current(id);
+    CoTaskMemFree(id);
+    if (!endpoint || current != audioId) {
+        DisconnectVolume();
+        audioId = std::move(current);
+        device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
+        ReadVolume();
+    }
+    if (endpoint && !watchVolume)
+        watchVolume = SUCCEEDED(endpoint->RegisterControlChangeNotify(audioEvents.as<IAudioEndpointVolumeCallback>().get()));
 }
 
 LRESULT CALLBACK CapsHook(int code, WPARAM message, LPARAM detail) {
@@ -240,8 +270,11 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_TIMER:
         ilha::SetFullscreen(locked);
-        PollAudio();
+        if ((!watchDevices || !watchVolume) && GetTickCount64() >= nextAudioCheck) BindAudio();
+        if (!watchVolume) ReadVolume();
         return 0;
+    case EndpointChanged: BindAudio(); return 0;
+    case VolumeChanged: ReadVolume(); return 0;
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK) locked = true;
         if (w == WTS_SESSION_UNLOCK) locked = false;
@@ -258,6 +291,8 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
+        DisconnectVolume();
+        if (watchDevices) audio->UnregisterEndpointNotificationCallback(audioEvents.as<IMMNotificationClient>().get());
         WTSUnRegisterSessionNotification(window);
         UpdateTrayIcon(NIM_DELETE);
         PostQuitMessage(0);
@@ -398,6 +433,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     WTSRegisterSessionNotification(host, NOTIFY_FOR_THIS_SESSION);
     keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, CapsHook, instance, 0);
     CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(audio.put()));
+    if (audio) {
+        audioEvents = winrt::make_self<AudioEvents>(host);
+        watchDevices = SUCCEEDED(audio->RegisterEndpointNotificationCallback(audioEvents.as<IMMNotificationClient>().get()));
+        BindAudio();
+    }
     SetTimer(host, 1, 300, nullptr);
     WatchNotifications(host);
 
