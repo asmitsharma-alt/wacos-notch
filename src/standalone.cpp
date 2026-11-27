@@ -1,17 +1,21 @@
 #include "shell/shell.h"
 #include "comum/simbolos.h"
 #include "settings_resources.h"
+#include "quick_controls.h"
+#include "quick_search.h"
 #include <shlobj.h>
 #include <shellscalingapi.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <mmsystem.h>
 #include <wtsapi32.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.UI.Notifications.Management.h>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <set>
@@ -23,21 +27,26 @@ constexpr UINT EndpointChanged = WM_APP + 3;
 constexpr UINT VolumeChanged = WM_APP + 4;
 constexpr UINT TrayId = 1;
 constexpr int ToggleVisibilityHotkey = 1;
+constexpr int SearchHotkeyId = 2;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
                    Hover, Volume, Notifications, ShowLyrics, StartWithWindows, HideOff, Hide10, Hide20, HideCustom,
-                   ToggleVisibility, Exit };
+                   ToggleVisibility, OpenQuick, OpenSearchCmd, Exit };
 
 HWND host;
 std::wstring config;
 bool locked;
 bool capsHeld;
 bool visibilityHotkeyRegistered;
+UINT searchHotkeyMod = MOD_ALT;
+UINT searchHotkeyVk = VK_SPACE;
+bool searchHotkeyRegistered = false;
 HHOOK keyboard;
 winrt::com_ptr<IMMDeviceEnumerator> audio;
 winrt::com_ptr<IAudioEndpointVolume> endpoint;
 std::wstring audioId;
+std::wstring audioName;
 bool watchDevices, watchVolume;
 float lastVolume = -1;
 BOOL lastMute;
@@ -157,7 +166,8 @@ void ReadVolume() {
     float level;
     BOOL muted;
     if (!endpoint || FAILED(endpoint->GetMasterVolumeLevelScalar(&level)) || FAILED(endpoint->GetMute(&muted))) return;
-    if (lastVolume >= 0 && (std::fabs(lastVolume - level) > 0.001f || lastMute != muted))
+    if (lastVolume >= 0 && (std::fabs(lastVolume - level) > 0.001f || lastMute != muted) &&
+        !quick::InUse() && !quick::Focused())
         ilha::Volume(muted ? 0.f : level, muted != FALSE);
     lastVolume = level;
     lastMute = muted;
@@ -168,6 +178,7 @@ void DisconnectVolume() {
     watchVolume = false;
     endpoint = nullptr;
     audioId.clear();
+    audioName.clear();
     lastVolume = -1;
 }
 
@@ -186,6 +197,13 @@ void BindAudio() {
     if (!endpoint || current != audioId) {
         DisconnectVolume();
         audioId = std::move(current);
+        winrt::com_ptr<IPropertyStore> properties;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.put()))) {
+            PROPVARIANT name{};
+            if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR && name.pwszVal)
+                audioName = name.pwszVal;
+            PropVariantClear(&name);
+        }
         device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
         ReadVolume();
     }
@@ -242,25 +260,33 @@ INT_PTR CALLBACK AutoHideDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     return TRUE;
 }
 
-void ShowMenu(HWND owner) {
+enum class MenuPage { All, Theme, AutoHide };
+
+void ShowMenu(HWND owner, MenuPage page = MenuPage::All) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     auto style = shell::Setting(L"ilha_estilo", L"notch");
     auto add = [&](UINT id, const wchar_t* label, bool checked = false) {
         AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
     };
-    add(NotchStyle, L"Notch", style == L"notch");
-    add(PillStyle, L"Pill", style == L"ilha");
-    add(ActivityStyle, L"Activity only", style == L"notificacao");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    add(Sequoia, L"Sequoia", !liquid::On() && !liquid::Leopard());
-    add(Tahoe, L"Tahoe", liquid::On() && !liquid::Golden());
-    add(Golden, L"Golden Gate", liquid::Golden());
-    add(Leopard, L"Leopard", liquid::Leopard());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"0") == L"1");
+    if (page == MenuPage::All) {
+        add(NotchStyle, L"Notch", style == L"notch");
+        add(PillStyle, L"Pill", style == L"ilha");
+        add(ActivityStyle, L"Activity only", style == L"notificacao");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    if (page != MenuPage::AutoHide) {
+        add(Sequoia, L"Sequoia", !liquid::On() && !liquid::Leopard());
+        add(Tahoe, L"Tahoe", liquid::On() && !liquid::Golden());
+        add(Golden, L"Golden Gate", liquid::Golden());
+        add(Leopard, L"Leopard", liquid::Leopard());
+    }
+    if (page == MenuPage::All) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"0") == L"1");
+    }
     int autoHide = ilha::AutoHideSeconds();
-    if (HMENU hide = CreatePopupMenu()) {
+    if (HMENU hide = page == MenuPage::All ? CreatePopupMenu() : page == MenuPage::AutoHide ? menu : nullptr) {
         auto delay = [&](UINT command, const wchar_t* label, bool selected) {
             AppendMenuW(hide, MF_STRING | (selected ? MF_CHECKED : MF_UNCHECKED), command, label);
         };
@@ -270,16 +296,25 @@ void ShowMenu(HWND owner) {
         delay(Hide10, L"&10 seconds", autoHide == 10);
         delay(Hide20, L"&20 seconds", autoHide == 20);
         delay(HideCustom, label.c_str(), custom);
-        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hide), L"&Auto-hide")) DestroyMenu(hide);
+        if (hide != menu && !AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hide), L"&Auto-hide"))
+            DestroyMenu(hide);
     }
-    add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
-    add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
-    add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
-    bool startsWithWindows = StartsWithWindows();
-    add(StartWithWindows, L"Start with &Windows", startsWithWindows);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    add(ToggleVisibility, visibilityHotkeyRegistered ? L"Show / hide notch\tCtrl+Alt+N" : L"Show / hide notch");
-    add(Exit, L"Exit");
+    bool startsWithWindows = false;
+    if (page == MenuPage::All) {
+        add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
+        add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
+        add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
+        startsWithWindows = StartsWithWindows();
+        add(StartWithWindows, L"Start with &Windows", startsWithWindows);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        std::wstring searchLabel = searchHotkeyRegistered
+            ? L"Quick Search\t" + quick::FormatHotkey(searchHotkeyMod, searchHotkeyVk)
+            : L"Quick Search";
+        add(OpenSearchCmd, searchLabel.c_str());
+        add(OpenQuick, L"Quick Controls");
+        add(ToggleVisibility, visibilityHotkeyRegistered ? L"Show / hide notch\tCtrl+Alt+N" : L"Show / hide notch");
+        add(Exit, L"Exit");
+    }
     POINT cursor{};
     GetCursorPos(&cursor);
     SetForegroundWindow(owner);
@@ -314,6 +349,8 @@ void ShowMenu(HWND owner) {
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
         return;
     case ToggleVisibility: ilha::ToggleVisibility(); return;
+    case OpenSearchCmd: ilha::OpenQuickSearch(); return;
+    case OpenQuick: ilha::OpenQuickControls(); return;
     case Exit: PostMessageW(owner, WM_CLOSE, 0, 0); return;
     default: return;
     }
@@ -324,6 +361,7 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_HOTKEY:
         if (w == ToggleVisibilityHotkey) { ilha::ToggleVisibility(); return 0; }
+        if (w == SearchHotkeyId) { ilha::OpenQuickSearch(); return 0; }
         break;
     case WM_TIMER:
         ilha::SetFullscreen(locked);
@@ -348,7 +386,9 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
+        quick::Hide();
         if (visibilityHotkeyRegistered) UnregisterHotKey(window, ToggleVisibilityHotkey);
+        if (searchHotkeyRegistered) UnregisterHotKey(window, SearchHotkeyId);
         DisconnectVolume();
         if (watchDevices) audio->UnregisterEndpointNotificationCallback(audioEvents.as<IMMNotificationClient>().get());
         WTSUnRegisterSessionNotification(window);
@@ -362,6 +402,130 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
 }
 
 std::wstring shell::dir;
+
+quick::Audio quick::AudioState() {
+    return { audioName.empty() ? L"Default output" : audioName, lastVolume >= 0 ? lastVolume : 0.f,
+             lastMute != FALSE, endpoint && lastVolume >= 0 };
+}
+
+quick::HotkeyConfig quick::SearchHotkey() {
+    return { searchHotkeyMod, searchHotkeyVk };
+}
+
+bool quick::SetSearchHotkey(UINT modifiers, UINT vk, std::wstring& status) {
+    if (!host || !vk || !modifiers) {
+        status = L"Press a modifier (Ctrl/Alt/Shift) + key.";
+        return false;
+    }
+    if (searchHotkeyRegistered) UnregisterHotKey(host, SearchHotkeyId);
+    if (RegisterHotKey(host, SearchHotkeyId, modifiers | MOD_NOREPEAT, vk)) {
+        searchHotkeyMod = modifiers;
+        searchHotkeyVk = vk;
+        searchHotkeyRegistered = true;
+        Set(L"search_hotkey_mod", std::to_wstring(modifiers).c_str());
+        Set(L"search_hotkey_vk", std::to_wstring(vk).c_str());
+        status = L"Shortcut updated to " + FormatHotkey(modifiers, vk) + L".";
+        return true;
+    }
+    if (searchHotkeyRegistered)
+        searchHotkeyRegistered = RegisterHotKey(host, SearchHotkeyId, searchHotkeyMod | MOD_NOREPEAT, searchHotkeyVk) != FALSE;
+    status = FormatHotkey(modifiers, vk) + L" is already used by another app.";
+    return false;
+}
+
+namespace {
+struct __declspec(uuid("f8679f50-850a-41cf-9c72-430f290290c8")) IPolicyConfig : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+constexpr CLSID CLSID_PolicyConfigClient{ 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+}
+
+std::vector<quick::AudioOutput> quick::AudioOutputs() {
+    std::vector<quick::AudioOutput> outputs;
+    if (!audio) return outputs;
+    winrt::com_ptr<IMMDeviceCollection> collection;
+    if (FAILED(audio->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.put()))) return outputs;
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count))) return outputs;
+    for (UINT i = 0; i < count; ++i) {
+        winrt::com_ptr<IMMDevice> device;
+        if (FAILED(collection->Item(i, device.put()))) continue;
+        PWSTR id = nullptr;
+        if (FAILED(device->GetId(&id)) || !id) continue;
+        AudioOutput row;
+        row.id = id;
+        CoTaskMemFree(id);
+        row.active = !audioId.empty() && _wcsicmp(row.id.c_str(), audioId.c_str()) == 0;
+        winrt::com_ptr<IPropertyStore> properties;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.put()))) {
+            PROPVARIANT name{};
+            if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR && name.pwszVal)
+                row.name = name.pwszVal;
+            PropVariantClear(&name);
+        }
+        if (row.name.empty()) row.name = L"Audio output";
+        outputs.push_back(std::move(row));
+    }
+    std::stable_sort(outputs.begin(), outputs.end(), [](const AudioOutput& a, const AudioOutput& b) {
+        if (a.active != b.active) return a.active;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return outputs;
+}
+
+bool quick::SetAudioOutput(const std::wstring& id) {
+    if (id.empty()) return false;
+    winrt::com_ptr<IPolicyConfig> policy;
+    if (FAILED(CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(policy.put()))))
+        return false;
+    const HRESULT console = policy->SetDefaultEndpoint(id.c_str(), eConsole);
+    const HRESULT multimedia = policy->SetDefaultEndpoint(id.c_str(), eMultimedia);
+    const HRESULT comms = policy->SetDefaultEndpoint(id.c_str(), eCommunications);
+    if (FAILED(console) && FAILED(multimedia) && FAILED(comms)) return false;
+    BindAudio();
+    return true;
+}
+void quick::SetVolume(float value) {
+    if (endpoint) {
+        endpoint->SetMasterVolumeLevelScalar(value, nullptr);
+        ReadVolume();
+    }
+}
+void quick::ToggleMute() {
+    if (endpoint) {
+        endpoint->SetMute(!lastMute, nullptr);
+        ReadVolume();
+    }
+}
+void quick::ChooseTheme(HWND owner) { ShowMenu(owner, MenuPage::Theme); }
+void quick::OpenAutoHide(HWND owner) { ShowMenu(owner, MenuPage::AutoHide); }
+void quick::SetNotchStyle(int style) {
+    Set(L"ilha_estilo", style == 2 ? L"notificacao" : style == 1 ? L"ilha" : L"notch");
+    ilha::Reload();
+}
+void quick::ToggleLyrics() {
+    Set(L"lyrics", shell::Setting(L"lyrics", L"1") == L"1" ? L"0" : L"1");
+    ilha::Reload();
+}
+std::wstring quick::SearchBrowser() { return shell::Setting(L"search_browser", L""); }
+std::wstring quick::SearchBrowserName() { return shell::Setting(L"search_browser_name", L""); }
+void quick::SetSearchBrowser(const std::wstring& exePath, const std::wstring& name) {
+    Set(L"search_browser", exePath.c_str());
+    Set(L"search_browser_name", name.c_str());
+}
+std::wstring quick::SearchFallback() { return shell::Setting(L"search_web_fallback", L"g"); }
+void quick::SetSearchFallback(const std::wstring& key) { Set(L"search_web_fallback", key.c_str()); }
 
 void Log(const wchar_t* format, ...) {
     wchar_t text[1024];
@@ -489,6 +653,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     visibilityHotkeyRegistered = RegisterHotKey(host, ToggleVisibilityHotkey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N') != FALSE;
     if (!visibilityHotkeyRegistered) Log(L"Could not register Ctrl+Alt+N (%lu)", GetLastError());
+    {
+        auto modStr = shell::Setting(L"search_hotkey_mod", L"");
+        auto vkStr = shell::Setting(L"search_hotkey_vk", L"");
+        if (!modStr.empty() && !vkStr.empty()) {
+            UINT m = static_cast<UINT>(std::wcstoul(modStr.c_str(), nullptr, 10));
+            UINT k = static_cast<UINT>(std::wcstoul(vkStr.c_str(), nullptr, 10));
+            if (m && k) { searchHotkeyMod = m; searchHotkeyVk = k; }
+        }
+        searchHotkeyRegistered = RegisterHotKey(host, SearchHotkeyId, searchHotkeyMod | MOD_NOREPEAT, searchHotkeyVk) != FALSE;
+        if (!searchHotkeyRegistered && modStr.empty() && vkStr.empty()) {
+            // Alt+Space can be claimed by PowerToys Run; fall back to Ctrl+Alt+Space on first run.
+            if (RegisterHotKey(host, SearchHotkeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)) {
+                searchHotkeyMod = MOD_CONTROL | MOD_ALT;
+                searchHotkeyVk = VK_SPACE;
+                searchHotkeyRegistered = true;
+            }
+        }
+        if (!searchHotkeyRegistered) Log(L"Could not register search hotkey (%lu)", GetLastError());
+        quick::WarmSearchCache();
+    }
     UpdateTrayIcon(NIM_ADD);
     WTSRegisterSessionNotification(host, NOTIFY_FOR_THIS_SESSION);
     keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, CapsHook, instance, 0);
@@ -503,6 +687,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (quick::Translate(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

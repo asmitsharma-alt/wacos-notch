@@ -88,6 +88,7 @@ ID2D1DeviceContext* Gpu();                 // contexto compartilhado (criado na 
 ID2D1DeviceContext* GpuBegin(GpuSurface& s, int w, int h, float scale);  // já limpo e com BeginDraw
 void GpuEnd(GpuSurface& s);                       // EndDraw + Present (sem esperar a tela)
 void GpuFree(GpuSurface& s);
+void TrimGpu();
 // Desloca o conteúdo dentro da janela (px): a janela pode encolher/crescer sem recriar a imagem.
 void GpuOffset(GpuSurface& s, float x, float y);
 void GpuScale(GpuSurface& s, float scale, float cx, float cy);  // escala o desenho em volta de (cx, cy) px (animação dos painéis)
@@ -420,6 +421,18 @@ bool Create(HINSTANCE hi);
 void Reload();                  // ajustes mudaram (ilha, ilha_estilo, ilha_notificacoes, ilha_volume, ilha_passar)
 int AutoHideSeconds();
 void ToggleVisibility();
+void OpenQuickControls();
+void OpenQuickSearch();
+void DismissQuickControls();
+void CloseQuickControls();
+void TouchQuickControls();
+void ResizeQuickControls();
+void QuickDeactivated();
+void OpenQuickTimer();
+void OpenQuickShelf();
+bool MediaAvailable();
+bool MediaPlaying();
+void QuickPlayback(int command);
 void SetFullscreen(bool locked); // a janela da frente mudou: confere tela cheia no monitor principal (jogo, vídeo, app) e some na hora
 bool On();
 // notificação nova: true = a ilha mostrou (o banner do canto não aparece). icon desenha o ícone do app em r (DIP)

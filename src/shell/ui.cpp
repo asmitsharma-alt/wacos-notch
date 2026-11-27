@@ -6,10 +6,11 @@
 #include <wincodec.h>
 #include "../comum/docicone.h"
 #include <d3d11_4.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <atomic>
+#include <malloc.h>
 #include <thread>
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,7 @@ ID2D1RenderTarget* ui::Begin(Surface& s, int w, int h, float scale) {
         s.w = w; s.h = h;
     }
     if (!s.rt) {
-        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
         if (FAILED(d2d->CreateDCRenderTarget(&props, &s.rt))) return nullptr;
         s.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -109,8 +110,9 @@ IDCompositionDevice* g_dcomp;
 
 ID2D1DeviceContext* ui::Gpu() {
     if (g_dc) return g_dc;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
-    if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
+    // Prefer WARP so this compact 2D overlay avoids loading heavy GPU UMDs (~45+ MB driver + private heaps).
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
+    if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
     if (FAILED(hr)) { Log(L"erro: D3D11 0x%08X", (unsigned)hr); return nullptr; }
     g_d3d->QueryInterface(IID_PPV_ARGS(&g_dxgi));
     // a captura de janelas (fotogpu.cpp) escreve quadros neste dispositivo de outras threads
@@ -280,6 +282,17 @@ void ui::GpuFree(GpuSurface& s) {
     if (s.target) s.target->Release();
     if (s.swap) s.swap->Release();
     s = GpuSurface{ s.hwnd };
+}
+
+void ui::TrimGpu() {
+    if (g_dxgi) {
+        IDXGIDevice3* dx3 = nullptr;
+        if (SUCCEEDED(g_dxgi->QueryInterface(IID_PPV_ARGS(&dx3))) && dx3) {
+            dx3->Trim();
+            dx3->Release();
+        }
+    }
+    _heapmin();
 }
 
 // Relógio de quadros: uma thread que espera a composição da tela (DwmFlush) e avisa a janela.

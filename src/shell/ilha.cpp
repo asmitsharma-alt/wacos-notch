@@ -26,6 +26,7 @@
 #include "shell.h"
 #include "../comum/simbolos.h"
 #include "../lyrics.h"
+#include "../quick_controls.h"
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <wincodec.h>
@@ -63,11 +64,11 @@ const UINT_PTR TM_AUTO_HIDE = 12, TM_REVEAL_EDGE = 13;
 
 enum Style { S_NOTCH, S_ILHA, S_AVISO };
 enum Mode { M_HIDDEN, M_IDLE, M_MEDIA, M_TIMER, M_HUD, M_PEEK, M_OPEN };
-enum Tab { TAB_HOME, TAB_TIMER, TAB_CLIP, TAB_SHELF, TAB_STATS, TAB_N };
+enum Tab { TAB_HOME, TAB_TIMER, TAB_CLIP, TAB_SHELF, TAB_STATS, TAB_QUICK, TAB_N };
 enum HudKind { HUD_VOL, HUD_CAPS, HUD_BAT };
 
 // medidas em pt
-const float WMAX = 470, HMAX = 210;   // a janela: o maior tamanho (aberta) com folga para a mola e a sombra
+const float WMAX = 500, HMAX = 430;   // inclui o painel de controles e a folga da animação
 const float PILL_H = 22;              // pílula fechada (estilos ilha/notificação): cabe na barra de menus
 const float OPEN_W = 300, BODY_H = 106;  // aberta: corpo de 300 pt (o player do Atoll tem ~280) e conteúdo abaixo do cabeçalho
 const float NOTCH_W = 184;            // entalhe parado
@@ -98,7 +99,7 @@ float g_barPt = 24;          // altura da barra de menus (pt)
 bool g_full;                 // app em tela cheia no monitor principal (ou tela travada): some
 bool g_shown;
 int g_autoHideSeconds;
-bool g_autoHidden, g_edgeRevealed, g_leftRevealEdge, g_revealTimer;
+bool g_autoHidden, g_edgeRevealed, g_leftRevealEdge, g_revealTimer, g_hideWaitingInUse;
 bool g_manuallyHidden;
 ULONGLONG g_hideDeadline;
 float g_revealWidth;
@@ -841,6 +842,7 @@ float TopOff() { return Notch() ? 0.f : std::max(0.f, (g_barPt - PILL_H) / 2); }
 
 Mode Want() {
     if (!g_on || g_full || g_manuallyHidden) return M_HIDDEN;
+    if (g_openOn && g_tab == TAB_QUICK && (quick::InUse() || quick::Focused())) return M_OPEN;
     if (g_peekOn) return M_PEEK;
     if (g_hudOn) return M_HUD;
     if (g_autoHidden) return M_HIDDEN;
@@ -857,7 +859,10 @@ Size SizeOf(Mode m) {
     float mediaWidth = Notch() ? NOTCH_W + 80 + priv : 232 + priv;
     if (m == M_MEDIA && g_m.lyricSheet && !g_m.lyricSheet->synced.empty())
         mediaWidth = std::clamp(g_lyricWidth + (g_tRun ? 118.f : 78.f) + priv, mediaWidth, WMAX - 28);
-    float openWidth = OPEN_W;
+    const bool quickPage = m == M_OPEN && g_tab == TAB_QUICK;
+    const auto qSize = quick::DesiredSize();
+    float openWidth = quickPage ? qSize.width + 22.f : OPEN_W;
+    float bodyHeight = quickPage ? qSize.height + 14.f : BODY_H;
     if (m == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet)
         openWidth = std::clamp(g_lyricWidth + 106.f, OPEN_W, WMAX - 68);
     if (Notch()) {
@@ -868,7 +873,7 @@ Size SizeOf(Mode m) {
             case M_MEDIA: case M_TIMER: return { mediaWidth, H, 0, 6 };
             case M_HUD:   return { NOTCH_W + 2 * 66, H, 0, 6 };
             case M_PEEK:  return { 320, H + 50, 0, 10 };
-            case M_OPEN:  return { openWidth, H + BODY_H, 0, 10 };
+            case M_OPEN:  return { openWidth, H + bodyHeight, 0, 10 };
             default:      return { NOTCH_W * 0.7f, H * 0.5f, 0, 4 };
             }
         }
@@ -877,7 +882,7 @@ Size SizeOf(Mode m) {
         case M_MEDIA: case M_TIMER: return { mediaWidth, H, 6, 9 };
         case M_HUD:   return { NOTCH_W + 2 * 66, H, 6, 9 };
         case M_PEEK:  return { 320 + 2 * 12, H + 50, 12, 20 };
-        case M_OPEN:  return { openWidth + 2 * 19, H + BODY_H, 19, 24 };  // largura com as orelhas (Atoll: 19 em cima, 24 embaixo)
+        case M_OPEN:  return { openWidth + 2 * 19, H + bodyHeight, 19, 24 };  // largura com as orelhas (Atoll: 19 em cima, 24 embaixo)
         default:      return { NOTCH_W * 0.7f, H * 0.5f, 4, 6 };
         }
     }
@@ -888,13 +893,14 @@ Size SizeOf(Mode m) {
     case M_PEEK:  return { 320, 54, 20, 20 };
     case M_OPEN: {  // cantos do cartão por tema: Golden Gate maiores (macOS 27), Leopard o HUD do 10.5
         float r = liquid::Golden() ? 30.f : liquid::Leopard() ? 12.f : 24.f;
-        return { openWidth, 28 + BODY_H, r, r };
+        return { openWidth, 28 + bodyHeight, r, r };
     }
     default:      return { 90, 14, 7, 7 };
     }
 }
 
 void CancelAutoHideTimeout() {
+    g_hideWaitingInUse = false;
     if (!g_hideDeadline) return;
     KillTimer(g_wnd, TM_AUTO_HIDE);
     g_hideDeadline = 0;
@@ -907,7 +913,7 @@ bool CursorAtRevealEdge() {
 
 void UpdateAutoHideTimers() {
     bool enabled = g_autoHideSeconds > 0 && g_on && !g_full && !g_manuallyHidden;
-    bool idle = enabled && g_shown && g_mode != M_HIDDEN && !g_autoHidden && !g_hoverIn && !g_dragIn;
+    bool idle = enabled && g_shown && g_mode != M_HIDDEN && !g_autoHidden && !g_hoverIn && !g_dragIn && !quick::InUse();
     if (!idle) CancelAutoHideTimeout();
     else if (!g_hideDeadline) {
         UINT milliseconds = g_autoHideSeconds * 1000;
@@ -988,6 +994,7 @@ void Update() {
     Mode m = Want();
     // ia aparecer do nada: confere antes se não há algo em tela cheia (vídeo que entrou em tela cheia sem trocar de janela)
     if (m != M_HIDDEN && !g_shown && FullOnPrimary()) { g_full = true; Log(L"ilha: tela cheia, some"); m = M_HIDDEN; }
+    if (m != M_OPEN || g_tab != TAB_QUICK) quick::Hide();
     double now = anim::Now();
     if (m != g_mode) {
         bool big = m == M_OPEN || m == M_PEEK, wasBig = g_mode == M_OPEN || g_mode == M_PEEK;
@@ -1232,8 +1239,8 @@ void DrawProgressT(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F
 }
 
 // ---- abas
-const wchar_t TAB_GLYPH[TAB_N] = { 0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9 };
-const wchar_t* TAB_NAME[TAB_N] = { L"Início", L"Timer", L"Transferência", L"Estante", L"Sistema" };
+const wchar_t TAB_GLYPH[TAB_N] = { 0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE9E9 };
+const wchar_t* TAB_NAME[TAB_N] = { L"Início", L"Timer", L"Transferência", L"Estante", L"Sistema", L"Quick Controls" };
 
 // b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus, como as abas do Atoll
 void DrawHeader(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b) {
@@ -1591,7 +1598,10 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
         D2D1_MATRIX_3X2_F old; dc->GetTransform(&old);
         float eh = anim::EaseOut(std::clamp((float)((t - 30) / 170), 0.f, 1.f));
         if (eh < 1) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), eh), nullptr);
-        DrawHeader(dc, br, b);
+        const float hw = g_tab == TAB_QUICK ? OPEN_W : (b.right - b.left);
+        const float mid = (b.left + b.right) * 0.5f;
+        const D2D1_RECT_F hb = { mid - hw * 0.5f, b.top, mid + hw * 0.5f, b.bottom };
+        DrawHeader(dc, br, hb);
         if (eh < 1) dc->PopLayer();
         float y0 = b.top + HeadH() + (Notch() ? 2 : 4);
         // o corpo entra descendo 8 pt e crescendo de 96% (o "blurReplace" do Atoll sem o desfoque) e, ao trocar de aba,
@@ -1611,6 +1621,7 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
         case TAB_CLIP: DrawClip(dc, br, b, y0); break;
         case TAB_SHELF: DrawShelf(dc, br, b, y0); break;
         case TAB_STATS: DrawStats(dc, br, b, y0); break;
+        case TAB_QUICK: break;
         default: break;
         }
         if (e < 1) { dc->PopLayer(); dc->SetTransform(old); }
@@ -1694,7 +1705,8 @@ void Paint() {
     // buffer through the closing animation so the swap chain never follows the spring.
     int compactHeight = (int)std::ceil(96 * sc);
     bool tall = g_mode == M_OPEN || (g_running && g_s.h > compactHeight);
-    int height = tall ? (int)std::ceil(168 * sc) : compactHeight;
+    const bool quickPage = g_mode == M_OPEN && g_tab == TAB_QUICK;
+    int height = tall ? (int)std::ceil(HMAX * sc) : compactHeight;
     auto* dc = ui::GpuBegin(g_s, (int)std::lround(WMAX * sc), height, sc);
     if (!dc) return;
     static winrt::com_ptr<ID2D1SolidColorBrush> brush;
@@ -1759,6 +1771,8 @@ void Paint() {
     D2D1_COLOR_F fill = D2D1::ColorF(0, 0, 0, 1);
     if (pill && Glassy()) fill = D2D1::ColorF(0.055f, 0.055f, 0.065f, 0.95f);
     if (pill && g_theme == TH_LEOPARD) fill = D2D1::ColorF(0.10f, 0.10f, 0.11f, 0.90f);
+    if (quickPage) fill.a = 1;
+    constexpr COLORREF graphite = RGB(30, 30, 32);
     br->SetColor(fill);
     if (leoNotch) {
         // grafite do HUD: degradê de cima (mais claro) para baixo, e o verniz Aqua na faixa da barra de menus
@@ -1778,6 +1792,11 @@ void Paint() {
             dc->FillRectangle(D2D1::RectF(p.left, p.top + band, p.right, p.top + band + 1), br);
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f));
             dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 1, p.right, p.top + band + 2), br);
+        }
+        if (quickPage && p.bottom > p.top + band + 3) {
+            // Match the native controls to the graphite body below the Aqua header.
+            br->SetColor(D2D1::ColorF(GetRValue(graphite) / 255.f, GetGValue(graphite) / 255.f, GetBValue(graphite) / 255.f));
+            dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 3, p.right, p.bottom), br);
         }
     } else dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), br);
     if (pill) {
@@ -1835,6 +1854,26 @@ void Paint() {
     }
     ui::GpuEnd(g_s);
     SetRegion();
+    if (quickPage) {
+        const float offset = TopOff() + HeadH() + 5.f;
+        const float availW = (p.right - p.left) - (Notch() && !leoNotch ? 2.f * std::max(0.f, g_rt.x) : 0.f);
+        const float availH = p.bottom - (p.top + HeadH() + 5.f);
+        if (availH >= 28.f && availW >= 80.f) {
+            const auto surface = leoNotch ? graphite :
+                pill ? RGB(std::lround(fill.r * 255), std::lround(fill.g * 255), std::lround(fill.b * 255)) : RGB(0, 0, 0);
+            const auto theme = g_theme == TH_LEOPARD ? quick::Theme::Leopard :
+                g_theme == TH_GOLDEN ? quick::Theme::Golden :
+                g_theme == TH_TAHOE ? quick::Theme::Tahoe : quick::Theme::Sequoia;
+            const float elapsed = static_cast<float>(anim::Now() - std::max(g_tabAt, g_modeAt));
+            const float opacity = (!g_running || anim::reduceMotion) ? 1.f
+                : anim::EaseOut(std::clamp((elapsed - 55.f) / 150.f, 0.f, 1.f));
+            quick::Show(g_wnd, offset, surface, theme,
+                        g_running ? availW : -1.f, g_running ? availH : -1.f, g_running ? bottom : 0.f,
+                        opacity);
+        } else {
+            quick::Suspend();
+        }
+    }
     if (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) {
         std::copy(std::begin(g_bars), std::end(g_bars), std::begin(g_paintedBars));
         g_paintedLyric = CurrentLyric(g_mode == M_OPEN);
@@ -1850,6 +1889,7 @@ void Frame() {
     float resp = 0.34f, damp = 0.88f;
     if (g_springKind == 1) { resp = 0.42f; damp = 0.78f; }
     else if (g_springKind == 2) { resp = 0.45f; damp = 1.0f; }
+    else if (g_springKind == 3) { resp = 0.28f; damp = 1.0f; }
     if (g_theme == TH_LEOPARD) { resp = g_springKind == 1 ? 0.36f : 0.32f; damp = 1.0f; }
     if (anim::reduceMotion) { resp = 0.2f; damp = 1; }
     bool moving = false;
@@ -1870,8 +1910,10 @@ void Frame() {
             ShowWindow(g_wnd, SW_HIDE);
             g_shown = false;
             g_rgn = {};
+            ui::GpuFree(g_s);
         }
         UpdateTimers();
+        ui::TrimGpu();
     }
 }
 
@@ -1890,6 +1932,7 @@ void Activate(const std::wstring& aumid) {  // traz o app que está tocando
 void Close() { g_openOn = false; KillTimer(g_wnd, TM_LEAVE); Update(); }
 void SetTab(int t) {
     if (t == g_tab) return;
+    if (g_mode == M_OPEN && (t == TAB_QUICK || g_tab == TAB_QUICK)) g_springKind = 3;
     g_tabDir = t > g_tab ? 1 : -1;
     g_tab = (Tab)t;
     g_tabAt = anim::Now();
@@ -2024,8 +2067,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (w) {
         case TM_AUTO_HIDE: {
             if (!g_hideDeadline || GetTickCount64() < g_hideDeadline) break;
+            const bool waitingInUse = g_hideWaitingInUse;
             CancelAutoHideTimeout();
             if (!g_autoHideSeconds || !g_shown || g_full || g_hoverIn || g_dragIn) break;
+            if (quick::InUse()) {
+                g_hideWaitingInUse = true;
+                g_hideDeadline = GetTickCount64() + 1000;
+                SetTimer(g_wnd, TM_AUTO_HIDE, 1000, nullptr);
+                break;
+            }
+            if (waitingInUse) { TouchNotch(); break; }
             POINT cursor{};
             if (GetCursorPos(&cursor) && WindowFromPoint(cursor) == h) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, h, 0};
@@ -2065,7 +2116,14 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Update();
             }
             break;
-        case TM_LEAVE: KillTimer(h, TM_LEAVE); if (!g_hoverIn && !g_dragIn) { Log(L"ilha: ponteiro saiu, fecha"); Close(); if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr); } break;
+        case TM_LEAVE:
+            if (quick::InUse() || quick::Focused()) {
+                if (quick::Focused()) KillTimer(h, TM_LEAVE);
+                break;
+            }
+            KillTimer(h, TM_LEAVE);
+            if (!g_hoverIn && !g_dragIn) { Log(L"ilha: ponteiro saiu, fecha"); Close(); if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr); }
+            break;
         case TM_PEEK: KillTimer(h, TM_PEEK); if (g_hoverIn && g_mode == M_PEEK) break; g_peekOn = false; g_peek = {}; Update(); break;
         case TM_HUD: KillTimer(h, TM_HUD); g_hudOn = false; Update(); break;
         case TM_PAUSE: KillTimer(h, TM_PAUSE); g_pauseHold = false; Update(); break;
@@ -2248,6 +2306,7 @@ bool ilha::Create(HINSTANCE hi) {
     RegisterDragDrop(g_wnd, &g_dropTgt);
     Place();
     ilha::Reload();
+    quick::Warm(g_wnd);
     return true;
 }
 
@@ -2312,6 +2371,7 @@ void ilha::Reload() {
     if (!g_notesOn) g_peekOn = false;
     Place();
     Update();
+    if (g_shown && !g_running) Paint();
 }
 
 int ilha::AutoHideSeconds() { return g_autoHideSeconds; }
@@ -2331,6 +2391,42 @@ void ilha::ToggleVisibility() {
     }
     Update();
 }
+
+void ilha::OpenQuickControls() {
+    if (!g_wnd || !g_on || g_full) return;
+    g_manuallyHidden = g_autoHidden = false;
+    g_openOn = true;
+    SetTab(TAB_QUICK);
+    Update();
+}
+
+void ilha::OpenQuickSearch() {
+    if (!g_wnd || !g_on || g_full) return;
+    g_manuallyHidden = g_autoHidden = false;
+    g_openOn = true;
+    SetTab(TAB_QUICK);
+    Update();
+    quick::OpenSearch(g_wnd);
+}
+
+void ilha::DismissQuickControls() { if (g_wnd) Close(); }
+void ilha::CloseQuickControls() { SetTab(TAB_HOME); }
+void ilha::TouchQuickControls() { if (g_wnd) TouchNotch(); }
+void ilha::ResizeQuickControls() {
+    if (g_wnd && g_mode == M_OPEN && g_tab == TAB_QUICK) {
+        g_springKind = 3;
+        Update();
+    }
+}
+void ilha::QuickDeactivated() {
+    if (g_wnd && g_openOn && g_tab == TAB_QUICK && !g_hoverIn && !quick::InUse())
+        SetTimer(g_wnd, TM_LEAVE, 250, nullptr);
+}
+void ilha::OpenQuickTimer() { SetTab(TAB_TIMER); }
+void ilha::OpenQuickShelf() { SetTab(TAB_SHELF); }
+bool ilha::MediaAvailable() { return g_m.has; }
+bool ilha::MediaPlaying() { return g_m.playing; }
+void ilha::QuickPlayback(int command) { if (g_m.has) MediaCmd(command); }
 
 namespace {
 // Tela cheia no monitor principal: jogo em Direct3D exclusivo ou apresentação (estado do Windows), ou a janela mais de
