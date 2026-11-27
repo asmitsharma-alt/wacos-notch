@@ -12,6 +12,7 @@ Download and run `WacOSNotch-Setup-x64.exe`. The installer creates a Start menu 
 
 - Hover or click to open the notch. The tabs include media playback, timer presets, clipboard history, a drag-and-drop file shelf, and system graphs.
 - Use the tray icon or the notch’s gear to switch between Notch, Pill, and Activity only, choose a WacOS theme, or exit.
+- Select **Start with Windows** in the same menu to launch WacOS Notch when you sign in. Select it again to turn startup off.
 - Volume changes, Caps Lock, downloads, and supported privacy events can appear in the notch. Windows notification previews depend on notification access and may be unavailable to an unpackaged desktop app.
 
 ## Build and run

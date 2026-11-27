@@ -19,8 +19,10 @@ namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT ToastMessage = WM_APP + 2;
 constexpr UINT TrayId = 1;
+constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
-                   Hover, Volume, Notifications, Exit };
+                   Hover, Volume, Notifications, StartWithWindows, Exit };
 
 HWND host;
 std::wstring config;
@@ -97,6 +99,27 @@ winrt::fire_and_forget WatchNotifications(HWND window) {
 
 void Set(const wchar_t* key, const wchar_t* value) {
     WritePrivateProfileStringW(L"Notch", key, value, config.c_str());
+}
+
+bool StartsWithWindows() {
+    DWORD size = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, StartupKey, StartupValue, RRF_RT_REG_SZ, nullptr,
+                        nullptr, &size) == ERROR_SUCCESS && size > sizeof(wchar_t);
+}
+
+bool SetStartWithWindows(bool enabled) {
+    if (!enabled) {
+        LSTATUS result = RegDeleteKeyValueW(HKEY_CURRENT_USER, StartupKey, StartupValue);
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
+    }
+
+    wchar_t executable[32768];
+    DWORD length = GetModuleFileNameW(nullptr, executable, _countof(executable));
+    // Windows limits a Run entry to 260 characters, including the quotes around paths with spaces.
+    if (!length || length + 2 > MAX_PATH) return false;
+    std::wstring command = L"\"" + std::wstring(executable, length) + L"\"";
+    return RegSetKeyValueW(HKEY_CURRENT_USER, StartupKey, StartupValue, REG_SZ, command.c_str(),
+                          static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
 void SetTheme(bool glass, bool golden, bool leopard) {
@@ -179,6 +202,9 @@ void ShowMenu(HWND owner) {
     add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"1") == L"1");
     add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
     add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
+    bool startsWithWindows = StartsWithWindows();
+    add(StartWithWindows, L"Start with &Windows", startsWithWindows);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Exit, L"Exit");
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -198,6 +224,10 @@ void ShowMenu(HWND owner) {
     case Hover: toggle(L"ilha_passar"); break;
     case Volume: toggle(L"ilha_volume"); break;
     case Notifications: toggle(L"ilha_notificacoes"); break;
+    case StartWithWindows:
+        if (!SetStartWithWindows(!startsWithWindows))
+            MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
+        return;
     case Exit: PostMessageW(owner, WM_CLOSE, 0, 0); return;
     default: return;
     }

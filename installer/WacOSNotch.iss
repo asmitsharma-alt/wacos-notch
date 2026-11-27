@@ -1,7 +1,7 @@
 [Setup]
 AppId={{E450E04C-E929-45A5-8BD0-406A7AB6370D}
 AppName=WacOS Notch
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=WacOS Notch contributors
 AppMutex=Local\StandaloneWacOSNotch
 AppSupportURL=https://github.com/asmitsharma-alt/wacos-notch/issues
@@ -26,6 +26,9 @@ Source: "..\LICENSE"; DestDir: "{app}"
 
 [Icons]
 Name: "{autoprograms}\WacOS Notch"; Filename: "{app}\WacOSNotch.exe"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "WacOSNotch"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\WacOSNotch.exe"; Description: "Launch WacOS Notch"; Flags: nowait postinstall skipifsilent
