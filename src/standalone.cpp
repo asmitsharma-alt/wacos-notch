@@ -22,7 +22,7 @@ constexpr UINT TrayId = 1;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
-                   Hover, ClickThrough, Volume, Notifications, ShowLyrics, StartWithWindows, Exit };
+                   Hover, Volume, Notifications, StartWithWindows, Exit };
 
 HWND host;
 std::wstring config;
@@ -184,9 +184,8 @@ void UpdateTrayIcon(DWORD command) {
     Shell_NotifyIconW(command, &icon);
 }
 
-void ShowMenu(HWND owner, bool trayContext = false) {
+void ShowMenu(HWND owner) {
     HMENU menu = CreatePopupMenu();
-    if (!menu) return;
     auto style = shell::Setting(L"ilha_estilo", L"notch");
     auto add = [&](UINT id, const wchar_t* label, bool checked = false) {
         AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
@@ -201,21 +200,10 @@ void ShowMenu(HWND owner, bool trayContext = false) {
     add(Leopard, L"Leopard", liquid::Leopard());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"1") == L"1");
-    add(ClickThrough, L"&Click-through mode", ilha::ClickThrough());
     add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
     add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
-    add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
     bool startsWithWindows = StartsWithWindows();
     add(StartWithWindows, L"Start with &Windows", startsWithWindows);
-    if (trayContext) {
-        HMENU root = CreatePopupMenu();
-        if (!root || !AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(menu), L"&Settings")) {
-            if (root) DestroyMenu(root);
-            DestroyMenu(menu);
-            return;
-        }
-        menu = root;
-    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Exit, L"Exit");
     POINT cursor{};
@@ -234,10 +222,8 @@ void ShowMenu(HWND owner, bool trayContext = false) {
     case Golden: SetTheme(true, true, false); break;
     case Leopard: SetTheme(false, false, true); break;
     case Hover: toggle(L"ilha_passar"); break;
-    case ClickThrough: ilha::ToggleClickThrough(); return;
     case Volume: toggle(L"ilha_volume"); break;
     case Notifications: toggle(L"ilha_notificacoes"); break;
-    case ShowLyrics: toggle(L"lyrics"); break;
     case StartWithWindows:
         if (!SetStartWithWindows(!startsWithWindows))
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
@@ -261,8 +247,7 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_DISPLAYCHANGE: ilha::Reload(); return 0;
     case TrayMessage:
-        if (l == WM_RBUTTONUP) ShowMenu(window, true);
-        if (l == WM_LBUTTONUP) ShowMenu(window);
+        if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) ShowMenu(window);
         return 0;
     case ToastMessage: {
         std::unique_ptr<Toast> toast(reinterpret_cast<Toast*>(l));
@@ -298,10 +283,6 @@ std::wstring shell::Setting(const wchar_t* key, const wchar_t* fallback) {
     GetPrivateProfileStringW(L"Notch", key, wcscmp(key, L"ilha") == 0 ? L"1" : fallback, value,
                             _countof(value), config.c_str());
     return value;
-}
-
-void shell::SetSetting(const wchar_t* key, const std::wstring& value) {
-    Set(key, value.c_str());
 }
 
 bool shell::Nossa(HWND window) {
