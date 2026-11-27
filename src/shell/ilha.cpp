@@ -25,6 +25,7 @@
 // de quadros só roda enquanto a mola mexe; barrinhas (30 q/s), timer (4/s) e Sistema (1/s) só enquanto aparecem.
 #include "shell.h"
 #include "../comum/simbolos.h"
+#include "../lyrics.h"
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <wincodec.h>
@@ -43,6 +44,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #pragma comment(lib, "windowsapp.lib")
@@ -65,6 +67,8 @@ enum HudKind { HUD_VOL, HUD_CAPS, HUD_BAT };
 const float WMAX = 470, HMAX = 210;   // a janela: o maior tamanho (aberta) com folga para a mola e a sombra
 const float PILL_H = 22;              // pílula fechada (estilos ilha/notificação): cabe na barra de menus
 const float OPEN_W = 300, BODY_H = 106;  // aberta: corpo de 300 pt (o player do Atoll tem ~280) e conteúdo abaixo do cabeçalho
+const float LYRICS_H = 54;
+const float LYRIC_STRIP_H = 18;
 const float NOTCH_W = 184;            // entalhe parado
 const float SHADOW = 10;              // margem da sombra (estilo ilha)
 
@@ -99,7 +103,7 @@ Spr g_w, g_h, g_rt, g_rb, g_a;  // largura, altura, raio de cima (orelha no notc
 bool g_running;
 RECT g_rgn{};
 IDWriteTextFormat *g_tfTitle, *g_tfSub, *g_tfSmall, *g_tfSmallR, *g_tfSmallC, *g_tfWing, *g_tfWingR, *g_tfBig, *g_tfVal,
-    *g_tfIcon, *g_tfIconS, *g_tfIconL, *g_tfChip;
+    *g_tfIcon, *g_tfIconS, *g_tfIconL, *g_tfChip, *g_tfLyric;
 
 // ---- estados
 bool g_openOn, g_hoverIn, g_pauseHold, g_dragIn;
@@ -124,6 +128,7 @@ struct Media {
     bool has = false, playing = false, shuffle = false, canShuffle = false;
     std::wstring title, artist, aumid;
     std::vector<BYTE> art; UINT aw = 0, ah = 0; unsigned artGen = 0;
+    std::shared_ptr<const lyrics::Sheet> lyricSheet;
     D2D1_COLOR_F tint{ 1, 1, 1, 1 };
     double pos = 0, len = 0, start = 0, at = 0;
 };
@@ -132,6 +137,11 @@ std::condition_variable g_mcv;
 Media g_md;
 bool g_mWake, g_mRebind, g_mProperties;
 uint64_t g_artRevision;
+std::condition_variable g_lyricsWake;
+std::optional<lyrics::Track> g_lyricsTrack;
+uint64_t g_lyricsRevision;
+bool g_lyricsEnabled;
+size_t g_lyricsScroll;
 struct Cmd { int c; double v; };
 std::vector<Cmd> g_cmds;   // 1 tocar/pausar, 2 próxima, 3 anterior, 4 aleatório (v), 5 posição (v s)
 bool g_mThread;
@@ -245,6 +255,48 @@ Track TrackFrom(const MediaProperties& properties) {
     return { properties.Title(), properties.Artist(), properties.AlbumTitle(), properties.TrackNumber() };
 }
 
+void LyricsThread() {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    std::deque<std::pair<lyrics::Track, std::shared_ptr<const lyrics::Sheet>>> cache;
+    uint64_t revision = 0;
+    auto nextRequest = std::chrono::steady_clock::time_point::min();
+    using namespace std::chrono_literals;
+    for (;;) {
+        std::optional<lyrics::Track> track;
+        {
+            std::unique_lock<std::mutex> lock(g_mmx);
+            g_lyricsWake.wait(lock, [&] { return revision != g_lyricsRevision; });
+            revision = g_lyricsRevision;
+            track = g_lyricsTrack;
+        }
+        if (!track) continue;
+        auto entry = std::find_if(cache.begin(), cache.end(), [&](const auto& item) { return item.first == *track; });
+        std::shared_ptr<const lyrics::Sheet> sheet;
+        if (entry != cache.end()) {
+            sheet = entry->second;
+        } else {
+            {
+                std::unique_lock<std::mutex> lock(g_mmx);
+                if (g_lyricsWake.wait_until(lock, nextRequest, [&] { return revision != g_lyricsRevision; })) continue;
+            }
+            auto result = lyrics::Find(*track);
+            nextRequest = std::chrono::steady_clock::now() + std::max(250ms,
+                std::chrono::duration_cast<std::chrono::milliseconds>(result.retryAfter));
+            sheet = std::move(result.sheet);
+            if (result.cacheable) {
+                if (cache.size() == 32) cache.pop_front();
+                cache.emplace_back(*track, sheet);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mmx);
+            if (revision != g_lyricsRevision) continue;
+            g_md.lyricSheet = std::move(sheet);
+        }
+        if (g_wnd) PostMessageW(g_wnd, WM_IL_MEDIA, 0, 0);
+    }
+}
+
 winrt::Windows::Foundation::IAsyncAction LoadArtwork(
     wmc::GlobalSystemMediaTransportControlsSession session, MediaProperties properties,
     Track track, uint64_t revision) {
@@ -356,11 +408,11 @@ void MediaThread() {
                     out.start = tl.StartTime().count() / 1e7;
                     out.len = std::max(0.0, tl.EndTime().count() / 1e7 - out.start);
                     double pos = tl.Position().count() / 1e7 - out.start;
-                    if (out.playing && out.len > 0) {
+                    if (out.playing) {
                         double age = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
                         if (age > 0 && age < 6 * 3600) pos += age;
                     }
-                    out.pos = std::clamp(pos, 0.0, out.len);
+                    out.pos = out.len > 0 ? std::clamp(pos, 0.0, out.len) : std::max(0.0, pos);
                 }
                 out.at = anim::Now();
             }
@@ -383,6 +435,23 @@ void MediaThread() {
                 out.tint = g_md.tint;
             }
             out.artGen = g_md.artGen + (changed && !g_md.art.empty());
+            std::optional<lyrics::Track> lookup;
+            if (g_lyricsEnabled && out.has && !out.artist.empty()) {
+                int seconds = out.len >= 1 && out.len <= 3600 ? static_cast<int>(std::lround(out.len)) : 0;
+                lyrics::Track song{out.title, out.artist, track.album.c_str(), seconds};
+                if (g_lyricsTrack && song.title == g_lyricsTrack->title && song.artist == g_lyricsTrack->artist &&
+                    song.album == g_lyricsTrack->album && song.seconds > 0 && g_lyricsTrack->seconds > 0 &&
+                    std::abs(song.seconds - g_lyricsTrack->seconds) <= 2)
+                    song.seconds = g_lyricsTrack->seconds;
+                if (out.playing || (g_lyricsTrack && *g_lyricsTrack == song)) lookup = std::move(song);
+            }
+            if (lookup == g_lyricsTrack) {
+                out.lyricSheet = std::move(g_md.lyricSheet);
+            } else {
+                g_lyricsTrack = std::move(lookup);
+                ++g_lyricsRevision;
+                g_lyricsWake.notify_one();
+            }
             g_md = std::move(out);
         }
         lastTrack = track;
@@ -399,6 +468,7 @@ void MediaStart() {
     if (g_mThread) return;
     g_mThread = true;
     { std::lock_guard<std::mutex> l(g_mmx); g_mWake = g_mRebind = true; }
+    std::thread(LyricsThread).detach();
     std::thread(MediaThread).detach();
 }
 
@@ -758,35 +828,37 @@ Mode Want() {
 struct Size { float w, h, rt, rb; };
 Size SizeOf(Mode m) {
     float priv = g_priv ? 24.f : 0.f;  // ponto verde/laranja na asa direita
+    float body = BODY_H + (g_tab == TAB_HOME && g_m.lyricSheet ? LYRICS_H : 0);
+    float strip = m == M_MEDIA && g_m.lyricSheet && !g_m.lyricSheet->synced.empty() ? LYRIC_STRIP_H : 0;
     if (Notch()) {
         const float H = g_barPt;
         if (liquid::Leopard()) {  // o HUD do 10.5 pendurado reto da barra (sem as orelhas do entalhe moderno), cantos de painel 6/10
             switch (m) {
             case M_IDLE:  return { NOTCH_W + priv, H, 0, 6 };
-            case M_MEDIA: case M_TIMER: return { NOTCH_W + 2 * 40 + priv, H, 0, 6 };
+            case M_MEDIA: case M_TIMER: return { NOTCH_W + 2 * 40 + priv, H + strip, 0, 6 };
             case M_HUD:   return { NOTCH_W + 2 * 66, H, 0, 6 };
             case M_PEEK:  return { 320, H + 50, 0, 10 };
-            case M_OPEN:  return { OPEN_W, H + BODY_H, 0, 10 };
+            case M_OPEN:  return { OPEN_W, H + body, 0, 10 };
             default:      return { NOTCH_W * 0.7f, H * 0.5f, 0, 4 };
             }
         }
         switch (m) {
         case M_IDLE:  return { NOTCH_W + priv, H, 6, 9 };
-        case M_MEDIA: case M_TIMER: return { NOTCH_W + 2 * 40 + priv, H, 6, 9 };
+        case M_MEDIA: case M_TIMER: return { NOTCH_W + 2 * 40 + priv, H + strip, 6, 9 };
         case M_HUD:   return { NOTCH_W + 2 * 66, H, 6, 9 };
         case M_PEEK:  return { 320 + 2 * 12, H + 50, 12, 20 };
-        case M_OPEN:  return { OPEN_W + 2 * 19, H + BODY_H, 19, 24 };  // largura com as orelhas (Atoll: 19 em cima, 24 embaixo)
+        case M_OPEN:  return { OPEN_W + 2 * 19, H + body, 19, 24 };  // largura com as orelhas (Atoll: 19 em cima, 24 embaixo)
         default:      return { NOTCH_W * 0.7f, H * 0.5f, 4, 6 };
         }
     }
     switch (m) {
     case M_IDLE:  return { 112 + priv, PILL_H, 11, 11 };
-    case M_MEDIA: case M_TIMER: return { 232 + priv, PILL_H, 11, 11 };
+    case M_MEDIA: case M_TIMER: return { 232 + priv, PILL_H + strip, 11, 11 };
     case M_HUD:   return { 244, PILL_H, 11, 11 };
     case M_PEEK:  return { 320, 54, 20, 20 };
     case M_OPEN: {  // cantos do cartão por tema: Golden Gate maiores (macOS 27), Leopard o HUD do 10.5
         float r = liquid::Golden() ? 30.f : liquid::Leopard() ? 12.f : 24.f;
-        return { OPEN_W, 28 + BODY_H, r, r };
+        return { OPEN_W, 28 + body, r, r };
     }
     default:      return { 90, 14, 7, 7 };
     }
@@ -897,6 +969,11 @@ std::wstring Clock(double s) {
     if (t >= 3600) swprintf_s(b, L"%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
     else swprintf_s(b, L"%d:%02d", t / 60, t % 60);
     return b;
+}
+
+double PlaybackPosition() {
+    double position = g_m.pos + (g_m.playing ? (anim::Now() - g_m.at) / 1000.0 : 0);
+    return g_m.len > 0 ? std::clamp(position, 0.0, g_m.len) : std::max(0.0, position);
 }
 std::wstring ClockFloor(double s) {
     int t = (int)std::max(0.0, s);
@@ -1113,7 +1190,7 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
     float ty = y0 + 54;
     double pos = 0, len = g_m.len;
     bool tl = has && len > 1;
-    if (tl) pos = std::clamp(g_m.pos + (g_m.playing ? (anim::Now() - g_m.at) / 1000.0 : 0), 0.0, len);
+    if (tl) pos = PlaybackPosition();
     D2D1_RECT_F tr = D2D1::RectF(L + 36, ty - 1.5f, R - 38, ty + 1.5f);
     Text(dc, br, tl ? ClockFloor(pos) : L"", g_tfSmall, D2D1::RectF(L, ty - 7, tr.left - 4, ty + 7), WHITE);
     Text(dc, br, tl ? L"-" + ClockFloor(len - pos) : L"", g_tfSmallR, D2D1::RectF(tr.right + 4, ty - 7, R, ty + 7), g_theme == TH_LEOPARD ? Accent() : g_m.tint);
@@ -1146,6 +1223,34 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
         }
         if (live) AddHit(bt.id, r);
     }
+}
+
+auto NextLyric(const std::vector<lyrics::Line>& lines) {
+    double milliseconds = PlaybackPosition() * 1000;
+    return std::upper_bound(lines.begin(), lines.end(), milliseconds,
+                            [](double time, const auto& line) { return time < line.milliseconds; });
+}
+
+void DrawLyrics(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F body, float top) {
+    if (!g_m.lyricSheet) return;
+    const auto& sheet = *g_m.lyricSheet;
+    const std::wstring* current = nullptr;
+    const std::wstring* following = nullptr;
+    if (!sheet.synced.empty()) {
+        auto next = NextLyric(sheet.synced);
+        if (next != sheet.synced.begin()) current = &std::prev(next)->text;
+        if (next != sheet.synced.end()) following = &next->text;
+    } else if (g_lyricsScroll < sheet.plain.size()) {
+        current = &sheet.plain[g_lyricsScroll];
+        if (g_lyricsScroll + 1 < sheet.plain.size()) following = &sheet.plain[g_lyricsScroll + 1];
+    }
+    float left = body.left + 16, right = body.right - 16;
+    br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f));
+    dc->DrawLine({left, top}, {right, top}, br);
+    if (current && !current->empty())
+        Text(dc, br, *current, g_tfLyric, D2D1::RectF(left, top + 3, right, top + 33), WHITE);
+    if (following && !following->empty())
+        Text(dc, br, *following, g_tfSmallC, D2D1::RectF(left, top + 34, right, top + 49), GRAY);
 }
 
 void Ring(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_POINT_2F c, float rad, float f, float stroke) {
@@ -1327,6 +1432,13 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
         if (g_tRun) Text(dc, br, Clock(TimerLeft() / 1000), g_tfWingR, D2D1::RectF(wingR - 60, cy - 8, wingR, cy + 8), ORANGE);
         else DrawBars(dc, br, D2D1::RectF(wingR - 18, cy - 6, wingR, cy + 6));
         DrawPrivDot(dc, br, closedBox);
+        if (m == M_MEDIA && g_m.lyricSheet && !g_m.lyricSheet->synced.empty()) {
+            const auto& lines = g_m.lyricSheet->synced;
+            auto next = NextLyric(lines);
+            if (next != lines.begin())
+                Text(dc, br, std::prev(next)->text, g_tfSmallC,
+                     D2D1::RectF(b.left + 8, b.top + closedH - 1, b.right - 8, b.top + closedH + 14), WHITE);
+        }
         break;
     }
     case M_HUD: {
@@ -1381,7 +1493,10 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
             dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), e), nullptr);
         }
         switch (g_tab) {
-        case TAB_HOME: DrawHome(dc, br, b, y0); break;
+        case TAB_HOME:
+            DrawHome(dc, br, b, y0);
+            DrawLyrics(dc, br, b, y0 + BODY_H - 5);
+            break;
         case TAB_TIMER: DrawTimer(dc, br, b, y0); break;
         case TAB_CLIP: DrawClip(dc, br, b, y0); break;
         case TAB_SHELF: DrawShelf(dc, br, b, y0); break;
@@ -1633,7 +1748,7 @@ void SetTab(int t) {
     g_tab = (Tab)t;
     g_tabAt = anim::Now();
     StartFrames();
-    UpdateTimers();
+    Update();
 }
 
 void ClickHit(const Hit& h, D2D1_POINT_2F p) {
@@ -1694,6 +1809,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             // só vale se continuar assim por 1,5 s, senão a ilha fechava e abria de novo
             if (!g_md.has && g_m.has && w != 1) { SetTimer(h, TM_GONE, 1500, nullptr); return 0; }
             KillTimer(h, TM_GONE);
+            if (g_m.lyricSheet != g_md.lyricSheet) g_lyricsScroll = 0;
             g_m = g_md;
         }
         if (was && !g_m.playing && g_m.has) { g_pauseHold = true; SetTimer(h, TM_PAUSE, 5000, nullptr); }
@@ -1720,6 +1836,19 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_IL_CAPS: SetTimer(h, TM_CAPS, 40, nullptr); return 0;  // o Windows ainda não trocou o estado da tecla
+    case WM_MOUSEWHEEL:
+        if (g_mode == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet && !g_m.lyricSheet->plain.empty()) {
+            POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(h, &point);
+            if (point.y / Sc() >= TopOff() + HeadH() + BODY_H - 3) {
+                int last = static_cast<int>(g_m.lyricSheet->plain.size()) - 1;
+                int steps = GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA;
+                g_lyricsScroll = static_cast<size_t>(std::clamp(static_cast<int>(g_lyricsScroll) - steps, 0, last));
+                if (!g_running) Paint();
+                return 0;
+            }
+        }
+        break;
     case WM_CLIPBOARDUPDATE:
         if (g_selfCopy) { g_selfCopy = false; return 0; }
         if (g_on) { ReadClipboard(); if (g_mode == M_OPEN && g_tab == TAB_CLIP && !g_running) Paint(); }
@@ -1863,13 +1992,15 @@ IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT wt, DWRITE_TEXT_ALIGNMENT 
 
 // fontes nas proporções do Atoll (título 12,5, artista 11, tempo 10,5); recriadas ao trocar de tema (Leopard: Lucida)
 void MakeFonts() {
-    for (auto** tf : { &g_tfTitle, &g_tfSub, &g_tfSmall, &g_tfSmallR, &g_tfSmallC, &g_tfWing, &g_tfWingR, &g_tfBig, &g_tfVal, &g_tfChip, &g_tfIcon, &g_tfIconS, &g_tfIconL })
+    for (auto** tf : { &g_tfTitle, &g_tfSub, &g_tfSmall, &g_tfSmallR, &g_tfSmallC, &g_tfWing, &g_tfWingR, &g_tfBig, &g_tfVal, &g_tfChip, &g_tfIcon, &g_tfIconS, &g_tfIconL, &g_tfLyric })
         if (*tf) { (*tf)->Release(); *tf = nullptr; }
     g_tfTitle = Fmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_tfSub = Fmt(11, DWRITE_FONT_WEIGHT_NORMAL);
     g_tfSmall = Fmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL);
     g_tfSmallR = Fmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
     g_tfSmallC = Fmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    g_tfLyric = Fmt(12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (g_tfLyric) g_tfLyric->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     g_tfWing = Fmt(11, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_tfWingR = Fmt(11, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
     g_tfBig = Fmt(28, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -1913,6 +2044,22 @@ void ilha::Reload() {
     g_notesOn = shell::Setting(L"ilha_notificacoes", L"1") != L"0";
     g_volOn = shell::Setting(L"ilha_volume", L"1") != L"0";
     g_hoverOpen = shell::Setting(L"ilha_passar", L"1") != L"0";
+    bool lyricsEnabled = g_on && shell::Setting(L"lyrics", L"1") != L"0";
+    bool lyricsChanged;
+    {
+        std::lock_guard<std::mutex> lock(g_mmx);
+        lyricsChanged = g_lyricsEnabled != lyricsEnabled;
+        g_lyricsEnabled = lyricsEnabled;
+        if (lyricsChanged && !lyricsEnabled) {
+            g_md.lyricSheet.reset();
+            g_m.lyricSheet.reset();
+            g_lyricsScroll = 0;
+            g_lyricsTrack.reset();
+            ++g_lyricsRevision;
+            g_lyricsWake.notify_one();
+        }
+    }
+    if (lyricsChanged && lyricsEnabled) MediaWake(false);
     if (Theme th = ThemeNow(); th != g_theme) { g_theme = th; MakeFonts(); Log(L"ilha: tema %d", (int)th); }
     if (g_on) {
         MediaStart();
