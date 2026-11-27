@@ -22,7 +22,7 @@ constexpr UINT TrayId = 1;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
-                   Hover, Volume, Notifications, StartWithWindows, Exit };
+                   Hover, Volume, Notifications, ShowLyrics, StartWithWindows, Exit };
 
 HWND host;
 std::wstring config;
@@ -202,6 +202,7 @@ void ShowMenu(HWND owner) {
     add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"1") == L"1");
     add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
     add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
+    add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
     bool startsWithWindows = StartsWithWindows();
     add(StartWithWindows, L"Start with &Windows", startsWithWindows);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -224,6 +225,7 @@ void ShowMenu(HWND owner) {
     case Hover: toggle(L"ilha_passar"); break;
     case Volume: toggle(L"ilha_volume"); break;
     case Notifications: toggle(L"ilha_notificacoes"); break;
+    case ShowLyrics: toggle(L"lyrics"); break;
     case StartWithWindows:
         if (!SetStartWithWindows(!startsWithWindows))
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);

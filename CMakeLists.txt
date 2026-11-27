@@ -3,6 +3,7 @@ project(WacOSNotch LANGUAGES CXX)
 
 add_executable(WacOSNotch WIN32
     src/standalone.cpp
+    src/lyrics.cpp
     src/shell/ilha.cpp
     src/shell/ui.cpp
     src/shell/anim.cpp
@@ -15,5 +16,5 @@ target_compile_options(WacOSNotch PRIVATE /utf-8 /EHsc /Gy /Gw)
 target_link_options(WacOSNotch PRIVATE /OPT:REF /OPT:ICF)
 target_link_libraries(WacOSNotch PRIVATE
     user32 gdi32 ole32 shell32 shlwapi d2d1 dwrite dwmapi shcore uuid advapi32
-    d3d11 dxgi dcomp windowscodecs windowsapp iphlpapi winmm wtsapi32
+    d3d11 dxgi dcomp windowscodecs windowsapp iphlpapi winmm wtsapi32 winhttp
 )
