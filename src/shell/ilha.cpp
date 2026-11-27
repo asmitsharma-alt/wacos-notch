@@ -56,6 +56,7 @@ namespace wmc = winrt::Windows::Media::Control;
 namespace {
 
 const UINT WM_IL_FRAME = WM_APP + 1, WM_IL_MEDIA = WM_APP + 2, WM_IL_CAPS = WM_APP + 3, WM_IL_PRIV = WM_APP + 4, WM_IL_DOWN = WM_APP + 5;
+const UINT WM_IL_RESTORE_CLICK = WM_APP + 6;
 const UINT_PTR TM_HOVER = 1, TM_LEAVE = 2, TM_PEEK = 3, TM_HUD = 4, TM_EQ = 5, TM_PAUSE = 6, TM_GONE = 7, TM_TICK = 8, TM_STATS = 9, TM_CAPS = 10;
 
 enum Style { S_NOTCH, S_ILHA, S_AVISO };
@@ -90,6 +91,8 @@ struct Spr {
 HWND g_wnd;
 ui::GpuSurface g_s;
 bool g_on, g_notesOn, g_volOn, g_hoverOpen;
+bool g_clickThrough, g_rightClickCaptured;
+HHOOK g_clickThroughHook;
 Style g_style = S_NOTCH;
 float g_barPt = 24;          // altura da barra de menus (pt)
 bool g_full;                 // app em tela cheia no monitor principal (ou tela travada): some
@@ -1760,6 +1763,77 @@ void Activate(const std::wstring& aumid) {  // traz o app que está tocando
 }
 
 void Close() { g_openOn = false; KillTimer(g_wnd, TM_LEAVE); Update(); }
+
+RECT HitBoundsOnScreen() {
+    if (!g_shown || IsRectEmpty(&g_rgn)) return {};
+    POINT origin{};
+    if (!ClientToScreen(g_wnd, &origin)) return {};
+    RECT bounds = g_rgn;
+    OffsetRect(&bounds, origin.x, origin.y);
+    return bounds;
+}
+
+bool CursorInNotch() {
+    POINT point{};
+    RECT bounds = HitBoundsOnScreen();
+    return GetCursorPos(&point) && PtInRect(&bounds, point);
+}
+
+LRESULT CALLBACK RestoreClickHook(int code, WPARAM message, LPARAM detail) {
+    // The transparent window cannot receive a right click itself. Catch only that gesture inside its footprint.
+    if (code == HC_ACTION && g_clickThrough && (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP)) {
+        RECT bounds = HitBoundsOnScreen();
+        bool inside = PtInRect(&bounds, reinterpret_cast<const MSLLHOOKSTRUCT*>(detail)->pt);
+        if (message == WM_RBUTTONDOWN && inside) {
+            g_rightClickCaptured = true;
+            return 1;
+        }
+        if (message == WM_RBUTTONUP && g_rightClickCaptured) {
+            g_rightClickCaptured = false;
+            if (inside) PostMessageW(g_wnd, WM_IL_RESTORE_CLICK, 0, 0);
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, message, detail);
+}
+
+bool SetClickThrough(bool enabled) {
+    if (!g_wnd) return false;
+    if (enabled == g_clickThrough) return true;
+    if (enabled) {
+        g_clickThroughHook = SetWindowsHookExW(WH_MOUSE_LL, RestoreClickHook, GetModuleHandleW(nullptr), 0);
+        if (!g_clickThroughHook) return false;
+    }
+
+    constexpr LONG_PTR passThroughStyles = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    LONG_PTR style = GetWindowLongPtrW(g_wnd, GWL_EXSTYLE);
+    SetLastError(ERROR_SUCCESS);
+    auto previous = SetWindowLongPtrW(g_wnd, GWL_EXSTYLE, enabled ? style | passThroughStyles : style & ~passThroughStyles);
+    bool updated = previous != 0 || GetLastError() == ERROR_SUCCESS;
+    if (updated && enabled && !SetLayeredWindowAttributes(g_wnd, 0, 255, LWA_ALPHA)) {
+        SetWindowLongPtrW(g_wnd, GWL_EXSTYLE, style);
+        updated = false;
+    }
+    if (!updated) {
+        if (enabled) { UnhookWindowsHookEx(g_clickThroughHook); g_clickThroughHook = nullptr; }
+        return false;
+    }
+    g_clickThrough = enabled;
+    if (!enabled) {
+        UnhookWindowsHookEx(g_clickThroughHook);
+        g_clickThroughHook = nullptr;
+        g_rightClickCaptured = false;
+    } else {
+        KillTimer(g_wnd, TM_HOVER);
+        g_hoverIn = false;
+        g_hoverHit = g_pressHit = H_NONE;
+        if (GetCapture() == g_wnd) ReleaseCapture();
+        if (g_openOn) SetTimer(g_wnd, TM_LEAVE, 250, nullptr);
+        if (!g_running) Paint();
+    }
+    return true;
+}
+
 void SetTab(int t) {
     if (t == g_tab) return;
     g_tabDir = t > g_tab ? 1 : -1;
@@ -1817,6 +1891,12 @@ void ClickHit(const Hit& h, D2D1_POINT_2F p) {
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
+    case WM_NCHITTEST:
+        if (g_clickThrough) return HTTRANSPARENT;
+        break;
+    case WM_IL_RESTORE_CLICK:
+        if (g_clickThrough) ilha::ToggleClickThrough();
+        return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_IL_FRAME: ui::FrameAck(h, WM_IL_FRAME); if (g_running) Frame(); return 0;
     case WM_IL_MEDIA: {
@@ -1860,7 +1940,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_IL_CAPS: SetTimer(h, TM_CAPS, 40, nullptr); return 0;  // o Windows ainda não trocou o estado da tecla
     case WM_MOUSEWHEEL:
-        if (g_mode == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet && !g_m.lyricSheet->plain.empty()) {
+        if (!g_clickThrough && g_mode == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet && !g_m.lyricSheet->plain.empty()) {
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ScreenToClient(h, &point);
             float scale = Sc();
@@ -1893,8 +1973,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         switch (w) {
         case TM_EQ: StepBars(); if (!g_running) Paint(); UpdateTimers(); break;
-        case TM_HOVER: KillTimer(h, TM_HOVER); if (g_hoverIn && g_mode != M_OPEN && g_mode != M_PEEK) { g_openOn = true; Update(); } break;
-        case TM_LEAVE: KillTimer(h, TM_LEAVE); if (!g_hoverIn && !g_dragIn) { Log(L"ilha: ponteiro saiu, fecha"); Close(); if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr); } break;
+        case TM_HOVER: KillTimer(h, TM_HOVER); if (!g_clickThrough && g_hoverIn && g_mode != M_OPEN && g_mode != M_PEEK) { g_openOn = true; Update(); } break;
+        case TM_LEAVE:
+            if (g_clickThrough && g_openOn && CursorInNotch()) break;
+            KillTimer(h, TM_LEAVE);
+            if (!g_hoverIn && !g_dragIn) { Close(); if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr); }
+            break;
         case TM_PEEK: KillTimer(h, TM_PEEK); if (g_hoverIn && g_mode == M_PEEK) break; g_peekOn = false; g_peek = {}; Update(); break;
         case TM_HUD: KillTimer(h, TM_HUD); g_hudOn = false; Update(); break;
         case TM_PAUSE: KillTimer(h, TM_PAUSE); g_pauseHold = false; Update(); break;
@@ -1923,6 +2007,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_MOUSEMOVE: {
+        if (g_clickThrough) return 0;
         D2D1_POINT_2F p = Pt(l);
         if (!g_hoverIn) {
             g_hoverIn = true;
@@ -1954,6 +2039,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr);
         return 0;
     case WM_LBUTTONDOWN: {
+        if (g_clickThrough) return 0;
         const Hit* ht = g_mode == M_OPEN ? HitAt(Pt(l)) : nullptr;
         g_pressHit = ht ? ht->id : H_NONE; g_pressArg = ht ? ht->arg : -1;
         g_pressPt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
@@ -1961,6 +2047,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_clickThrough) return 0;
         D2D1_POINT_2F p = Pt(l);
         HitId pressed = g_pressHit; int parg = g_pressArg;
         g_pressHit = H_NONE;
@@ -1980,11 +2067,14 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_RBUTTONUP: {
+        if (g_clickThrough) return 0;
         const Hit* ht = g_mode == M_OPEN ? HitAt(Pt(l)) : nullptr;
-        if (ht && ht->id == H_SHELF && ht->arg < (int)g_shelf.size()) {  // tira da Estante (o arquivo fica onde está)
+        if ((GetKeyState(VK_SHIFT) & 0x8000) && ht && ht->id == H_SHELF && ht->arg < (int)g_shelf.size()) {
             g_shelf.erase(g_shelf.begin() + ht->arg); ShelfSave();
             if (!g_running) Paint();
-        } else if (g_mode == M_OPEN) Close();
+        } else {
+            ilha::ToggleClickThrough();
+        }
         return 0;
     }
     case WM_DISPLAYCHANGE: case WM_DPICHANGED:
@@ -2069,6 +2159,7 @@ void ilha::Reload() {
     g_notesOn = shell::Setting(L"ilha_notificacoes", L"1") != L"0";
     g_volOn = shell::Setting(L"ilha_volume", L"1") != L"0";
     g_hoverOpen = shell::Setting(L"ilha_passar", L"1") != L"0";
+    SetClickThrough(shell::Setting(L"click_through", L"0") == L"1");
     bool lyricsEnabled = g_on && shell::Setting(L"lyrics", L"1") != L"0";
     bool lyricsChanged;
     {
@@ -2112,6 +2203,12 @@ void ilha::Reload() {
     if (!g_notesOn) g_peekOn = false;
     Place();
     Update();
+}
+
+bool ilha::ClickThrough() { return g_clickThrough; }
+
+void ilha::ToggleClickThrough() {
+    if (SetClickThrough(!g_clickThrough)) shell::SetSetting(L"click_through", g_clickThrough ? L"1" : L"0");
 }
 
 namespace {
