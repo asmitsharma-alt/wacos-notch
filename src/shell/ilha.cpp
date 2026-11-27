@@ -59,6 +59,7 @@ namespace {
 const UINT WM_IL_FRAME = WM_APP + 1, WM_IL_MEDIA = WM_APP + 2, WM_IL_CAPS = WM_APP + 3, WM_IL_PRIV = WM_APP + 4, WM_IL_DOWN = WM_APP + 5;
 const UINT_PTR TM_HOVER = 1, TM_LEAVE = 2, TM_PEEK = 3, TM_HUD = 4, TM_EQ = 5, TM_PAUSE = 6, TM_GONE = 7, TM_TICK = 8, TM_STATS = 9, TM_CAPS = 10;
 const UINT_PTR TM_TIMER_DONE = 11;
+const UINT_PTR TM_AUTO_HIDE = 12, TM_REVEAL_EDGE = 13;
 
 enum Style { S_NOTCH, S_ILHA, S_AVISO };
 enum Mode { M_HIDDEN, M_IDLE, M_MEDIA, M_TIMER, M_HUD, M_PEEK, M_OPEN };
@@ -96,6 +97,11 @@ Style g_style = S_NOTCH;
 float g_barPt = 24;          // altura da barra de menus (pt)
 bool g_full;                 // app em tela cheia no monitor principal (ou tela travada): some
 bool g_shown;
+int g_autoHideSeconds;
+bool g_autoHidden, g_edgeRevealed, g_leftRevealEdge, g_revealTimer;
+ULONGLONG g_hideDeadline;
+float g_revealWidth;
+RECT g_revealBounds{};
 Mode g_mode = M_HIDDEN, g_prev = M_HIDDEN;
 double g_modeAt, g_frameAt;
 int g_springKind;            // 0 troca fechada, 1 abrindo, 2 fechando
@@ -835,10 +841,11 @@ Mode Want() {
     if (!g_on || g_full) return M_HIDDEN;
     if (g_peekOn) return M_PEEK;
     if (g_hudOn) return M_HUD;
+    if (g_autoHidden) return M_HIDDEN;
     if (g_openOn) return M_OPEN;
     if (ShowsMedia()) return M_MEDIA;
     if (g_tRun) return M_TIMER;
-    if (g_style == S_AVISO && !g_priv) return M_HIDDEN;
+    if (g_style == S_AVISO && !g_priv && !g_edgeRevealed) return M_HIDDEN;
     return M_IDLE;
 }
 
@@ -885,6 +892,49 @@ Size SizeOf(Mode m) {
     }
 }
 
+void CancelAutoHideTimeout() {
+    if (!g_hideDeadline) return;
+    KillTimer(g_wnd, TM_AUTO_HIDE);
+    g_hideDeadline = 0;
+}
+
+bool CursorAtRevealEdge() {
+    POINT cursor{};
+    return GetCursorPos(&cursor) && PtInRect(&g_revealBounds, cursor);
+}
+
+void UpdateAutoHideTimers() {
+    bool enabled = g_autoHideSeconds > 0 && g_on && !g_full;
+    bool idle = enabled && g_shown && g_mode != M_HIDDEN && !g_autoHidden && !g_hoverIn && !g_dragIn;
+    if (!idle) CancelAutoHideTimeout();
+    else if (!g_hideDeadline) {
+        UINT milliseconds = g_autoHideSeconds * 1000;
+        if (SetTimer(g_wnd, TM_AUTO_HIDE, milliseconds, nullptr))
+            g_hideDeadline = GetTickCount64() + milliseconds;
+    }
+
+    bool reveal = enabled && g_autoHidden;
+    if (reveal && !g_revealTimer) {
+        g_leftRevealEdge = !CursorAtRevealEdge();
+        g_revealTimer = SetTimer(g_wnd, TM_REVEAL_EDGE, 120, nullptr) != 0;
+    } else if (!reveal && g_revealTimer) {
+        KillTimer(g_wnd, TM_REVEAL_EDGE);
+        g_revealTimer = false;
+    }
+}
+
+void TouchNotch() {
+    if (!g_autoHideSeconds) return;
+    CancelAutoHideTimeout();
+    if (g_autoHidden) {
+        g_autoHidden = false;
+        g_edgeRevealed = true;
+        Update();
+    } else {
+        UpdateAutoHideTimers();
+    }
+}
+
 void UpdateTimers() {
     auto watch = [](UINT_PTR id, UINT interval, bool enabled, bool& active) {
         if (enabled == active) return;
@@ -899,6 +949,7 @@ void UpdateTimers() {
     bool stats = g_shown && g_mode == M_OPEN && g_tab == TAB_STATS;
     if (stats && !g_statsTimer && g_st.cpu.empty() && !g_lastKern) SampleStats();
     watch(TM_STATS, 1000, stats, g_statsTimer);
+    UpdateAutoHideTimers();
 }
 
 void Place() {
@@ -910,6 +961,12 @@ void Place() {
     if (!dpi) dpi = 96;
     float sc = dpi / 96.f;
     g_barPt = std::max(18.f, menubar::HeightOn(mon) / sc);
+    if (g_autoHidden) {
+        const RECT& screen = mi.rcMonitor;
+        LONG width = std::min(screen.right - screen.left, std::lround(g_revealWidth * sc));
+        LONG left = screen.left + (screen.right - screen.left - width) / 2;
+        g_revealBounds = {left, screen.top, left + width, screen.top + (LONG)std::ceil(3 * sc)};
+    }
     int w = (int)std::lround(WMAX * sc), h = (int)std::lround(HMAX * sc);
     int x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
     SetWindowPos(g_wnd, HWND_TOPMOST, x, mi.rcMonitor.top, w, h, SWP_NOACTIVATE | (g_shown ? 0 : SWP_NOREDRAW));
@@ -1962,6 +2019,33 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_TIMER:
         switch (w) {
+        case TM_AUTO_HIDE: {
+            if (!g_hideDeadline || GetTickCount64() < g_hideDeadline) break;
+            CancelAutoHideTimeout();
+            if (!g_autoHideSeconds || !g_shown || g_full || g_hoverIn || g_dragIn) break;
+            POINT cursor{};
+            if (GetCursorPos(&cursor) && WindowFromPoint(cursor) == h) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, h, 0};
+                if (TrackMouseEvent(&track)) g_hoverIn = true;
+                UpdateAutoHideTimers();
+                break;
+            }
+            g_revealWidth = std::max(96.f, (g_rgn.right - g_rgn.left) / Sc());
+            g_autoHidden = true;
+            g_edgeRevealed = false;
+            g_openOn = false;
+            KillTimer(h, TM_HOVER);
+            KillTimer(h, TM_LEAVE);
+            Place();
+            Update();
+            break;
+        }
+        case TM_REVEAL_EDGE:
+            if (g_autoHidden && !g_full) {
+                if (!CursorAtRevealEdge()) g_leftRevealEdge = true;
+                else if (g_leftRevealEdge) TouchNotch();
+            }
+            break;
         case TM_EQ: {
             if (g_running || !g_eqTimer) break;
             bool changed = StepBars();
@@ -2011,6 +2095,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             TrackMouseEvent(&t);
             if (g_hoverOpen && g_mode != M_OPEN && g_mode != M_PEEK && g_mode != M_HUD) SetTimer(h, TM_HOVER, 200, nullptr);  // Atoll: passar o ponteiro abre
         }
+        TouchNotch();
         KillTimer(h, TM_LEAVE);
         // arrastar um arquivo da Estante para fora
         if (g_pressHit == H_SHELF && (w & MK_LBUTTON) && (std::abs(GET_X_LPARAM(l) - g_pressPt.x) > 5 || std::abs(GET_Y_LPARAM(l) - g_pressPt.y) > 5)) {
@@ -2033,8 +2118,10 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_hoverHit != H_NONE) { g_hoverHit = H_NONE; g_hoverArg = -1; if (!g_running) Paint(); }
         if (g_openOn) SetTimer(h, TM_LEAVE, 250, nullptr);
         if (g_peekOn) SetTimer(h, TM_PEEK, 1500, nullptr);
+        UpdateAutoHideTimers();
         return 0;
     case WM_LBUTTONDOWN: {
+        TouchNotch();
         const Hit* ht = g_mode == M_OPEN ? HitAt(Pt(l)) : nullptr;
         g_pressHit = ht ? ht->id : H_NONE; g_pressArg = ht ? ht->arg : -1;
         g_pressPt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
@@ -2061,6 +2148,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_RBUTTONUP: {
+        TouchNotch();
         const Hit* ht = g_mode == M_OPEN ? HitAt(Pt(l)) : nullptr;
         if (ht && ht->id == H_SHELF && ht->arg < (int)g_shelf.size()) {  // tira da Estante (o arquivo fica onde está)
             g_shelf.erase(g_shelf.begin() + ht->arg); ShelfSave();
@@ -2150,6 +2238,15 @@ void ilha::Reload() {
     g_notesOn = shell::Setting(L"ilha_notificacoes", L"1") != L"0";
     g_volOn = shell::Setting(L"ilha_volume", L"1") != L"0";
     g_hoverOpen = shell::Setting(L"ilha_passar", L"1") != L"0";
+    std::wstring delayValue = shell::Setting(L"auto_hide_seconds", L"0");
+    wchar_t* end = nullptr;
+    long delay = std::wcstol(delayValue.c_str(), &end, 10);
+    if (*end || delay < 0 || delay > MaxAutoHideSeconds) delay = 0;
+    if (delay != g_autoHideSeconds) {
+        CancelAutoHideTimeout();
+        g_autoHideSeconds = static_cast<int>(delay);
+        g_autoHidden = g_edgeRevealed = false;
+    }
     bool lyricsEnabled = g_on && shell::Setting(L"lyrics", L"1") != L"0";
     bool lyricsChanged;
     {
@@ -2194,6 +2291,8 @@ void ilha::Reload() {
     Place();
     Update();
 }
+
+int ilha::AutoHideSeconds() { return g_autoHideSeconds; }
 
 namespace {
 // Tela cheia no monitor principal: jogo em Direct3D exclusivo ou apresentação (estado do Windows), ou a janela mais de

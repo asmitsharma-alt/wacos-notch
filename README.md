@@ -13,6 +13,7 @@ Download and run `WacOSNotch-Setup-x64.exe`. The installer creates a Start menu 
 - Hover or click to open the notch. The tabs include media playback, timer presets, clipboard history, a drag-and-drop file shelf, and system graphs.
 - Timed lyrics follow playback between the album cover and visualizer, using the same color as the visualizer. The notch can widen for lyrics while keeping its usual height. Scroll over the lyrics in the expanded player when only plain text is available.
 - Use the tray icon or the notch’s gear to switch between Notch, Pill, and Activity only, choose a WacOS theme, or exit.
+- Choose **Auto-hide** in the tray or gear menu to hide after 10 seconds, 20 seconds, or a custom delay without touching the notch. Move the pointer to the top edge where the notch was to bring it back. This also works while a song is playing.
 - Select **Start with Windows** in the same menu to launch WacOS Notch when you sign in. Select it again to turn startup off.
 - Volume changes, Caps Lock, downloads, and supported privacy events can appear in the notch. Windows notification previews depend on notification access and may be unavailable to an unpackaged desktop app.
 

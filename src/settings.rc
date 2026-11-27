@@ -1,0 +1,14 @@
+#include <windows.h>
+#include "settings_resources.h"
+
+IDD_AUTO_HIDE_DELAY DIALOGEX 0, 0, 184, 77
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Custom auto-hide delay"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT         "Hide the notch after inactivity.", -1, 10, 9, 164, 10
+    LTEXT         "&Seconds (1-3600):", -1, 10, 29, 83, 10
+    EDITTEXT      IDC_AUTO_HIDE_SECONDS, 96, 26, 77, 14, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "OK", IDOK, 65, 55, 50, 14
+    PUSHBUTTON    "Cancel", IDCANCEL, 123, 55, 50, 14
+END

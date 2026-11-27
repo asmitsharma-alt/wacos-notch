@@ -1,5 +1,6 @@
 #include "shell/shell.h"
 #include "comum/simbolos.h"
+#include "settings_resources.h"
 #include <shlobj.h>
 #include <shellscalingapi.h>
 #include <shellapi.h>
@@ -24,7 +25,7 @@ constexpr UINT TrayId = 1;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
-                   Hover, Volume, Notifications, ShowLyrics, StartWithWindows, Exit };
+                   Hover, Volume, Notifications, ShowLyrics, StartWithWindows, HideOff, Hide10, Hide20, HideCustom, Exit };
 
 HWND host;
 std::wstring config;
@@ -214,8 +215,33 @@ void UpdateTrayIcon(DWORD command) {
     Shell_NotifyIconW(command, &icon);
 }
 
+INT_PTR CALLBACK AutoHideDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_INITDIALOG) {
+        SendDlgItemMessageW(dialog, IDC_AUTO_HIDE_SECONDS, EM_SETLIMITTEXT, 4, 0);
+        SetDlgItemInt(dialog, IDC_AUTO_HIDE_SECONDS, l > 0 ? static_cast<UINT>(l) : 10, FALSE);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(w) == IDCANCEL) {
+        EndDialog(dialog, 0);
+        return TRUE;
+    }
+    if (LOWORD(w) != IDOK) return FALSE;
+    BOOL parsed = FALSE;
+    UINT seconds = GetDlgItemInt(dialog, IDC_AUTO_HIDE_SECONDS, &parsed, FALSE);
+    if (!parsed || seconds < 1 || seconds > ilha::MaxAutoHideSeconds) {
+        MessageBoxW(dialog, L"Enter a delay from 1 to 3600 seconds.", L"Auto-hide", MB_OK | MB_ICONINFORMATION);
+        SetFocus(GetDlgItem(dialog, IDC_AUTO_HIDE_SECONDS));
+        SendDlgItemMessageW(dialog, IDC_AUTO_HIDE_SECONDS, EM_SETSEL, 0, -1);
+        return TRUE;
+    }
+    EndDialog(dialog, seconds);
+    return TRUE;
+}
+
 void ShowMenu(HWND owner) {
     HMENU menu = CreatePopupMenu();
+    if (!menu) return;
     auto style = shell::Setting(L"ilha_estilo", L"notch");
     auto add = [&](UINT id, const wchar_t* label, bool checked = false) {
         AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
@@ -230,6 +256,19 @@ void ShowMenu(HWND owner) {
     add(Leopard, L"Leopard", liquid::Leopard());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Hover, L"Open on hover", shell::Setting(L"ilha_passar", L"1") == L"1");
+    int autoHide = ilha::AutoHideSeconds();
+    if (HMENU hide = CreatePopupMenu()) {
+        auto delay = [&](UINT command, const wchar_t* label, bool selected) {
+            AppendMenuW(hide, MF_STRING | (selected ? MF_CHECKED : MF_UNCHECKED), command, label);
+        };
+        bool custom = autoHide != 0 && autoHide != 10 && autoHide != 20;
+        std::wstring label = custom ? L"&Custom (" + std::to_wstring(autoHide) + L" seconds)..." : L"&Custom...";
+        delay(HideOff, L"&Off", autoHide == 0);
+        delay(Hide10, L"&10 seconds", autoHide == 10);
+        delay(Hide20, L"&20 seconds", autoHide == 20);
+        delay(HideCustom, label.c_str(), custom);
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hide), L"&Auto-hide")) DestroyMenu(hide);
+    }
     add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
     add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
     add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
@@ -256,6 +295,16 @@ void ShowMenu(HWND owner) {
     case Volume: toggle(L"ilha_volume"); break;
     case Notifications: toggle(L"ilha_notificacoes"); break;
     case ShowLyrics: toggle(L"lyrics"); break;
+    case HideOff: Set(L"auto_hide_seconds", L"0"); break;
+    case Hide10: Set(L"auto_hide_seconds", L"10"); break;
+    case Hide20: Set(L"auto_hide_seconds", L"20"); break;
+    case HideCustom: {
+        INT_PTR seconds = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_AUTO_HIDE_DELAY),
+                                          owner, AutoHideDialog, autoHide);
+        if (seconds <= 0) return;
+        Set(L"auto_hide_seconds", std::to_wstring(seconds).c_str());
+        break;
+    }
     case StartWithWindows:
         if (!SetStartWithWindows(!startsWithWindows))
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
