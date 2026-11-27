@@ -130,7 +130,8 @@ struct Media {
 std::mutex g_mmx;
 std::condition_variable g_mcv;
 Media g_md;
-bool g_mWake, g_mRebind;
+bool g_mWake, g_mRebind, g_mProperties;
+uint64_t g_artRevision;
 struct Cmd { int c; double v; };
 std::vector<Cmd> g_cmds;   // 1 tocar/pausar, 2 próxima, 3 anterior, 4 aleatório (v), 5 posição (v s)
 bool g_mThread;
@@ -171,16 +172,18 @@ void Paint();
 void UpdateTimers();
 
 // ================= mídia (thread própria, por eventos)
-void MediaWake(bool rebind) {
-    { std::lock_guard<std::mutex> l(g_mmx); g_mWake = true; g_mRebind |= rebind; }
+void MediaWake(bool rebind, bool properties = false) {
+    {
+        std::lock_guard<std::mutex> lock(g_mmx);
+        g_mWake = true;
+        g_mRebind |= rebind;
+        g_mProperties |= properties;
+    }
     g_mcv.notify_all();
 }
 
-bool DecodeThumb(const wmc::GlobalSystemMediaTransportControlsSessionMediaProperties& p, std::vector<BYTE>& px, UINT& w, UINT& h) {
-    if (!p.Thumbnail()) return false;
-    winrt::Windows::Storage::Streams::IRandomAccessStreamWithContentType stream{ nullptr };
-    try { stream = p.Thumbnail().OpenReadAsync().get(); } catch (...) { return false; }  // capa ilegível: segue sem ela
-    if (!stream) return false;
+bool DecodeThumb(const winrt::Windows::Storage::Streams::IRandomAccessStreamWithContentType& stream,
+                 std::vector<BYTE>& px, UINT& w, UINT& h) {
     IStream* is = nullptr;
     bool ok = false;
     if (SUCCEEDED(CreateStreamOverRandomAccessStream(winrt::get_unknown(stream), IID_PPV_ARGS(&is)))) {
@@ -230,6 +233,61 @@ D2D1_COLOR_F ArtTint(const std::vector<BYTE>& px) {
     return D2D1::ColorF((float)(r + (1 - r) * k), (float)(g + (1 - g) * k), (float)(b + (1 - b) * k), 1);
 }
 
+using MediaProperties = wmc::GlobalSystemMediaTransportControlsSessionMediaProperties;
+
+struct Track {
+    winrt::hstring title, artist, album;
+    int32_t number = 0;
+    bool operator==(const Track&) const = default;
+};
+
+Track TrackFrom(const MediaProperties& properties) {
+    return { properties.Title(), properties.Artist(), properties.AlbumTitle(), properties.TrackNumber() };
+}
+
+winrt::Windows::Foundation::IAsyncAction LoadArtwork(
+    wmc::GlobalSystemMediaTransportControlsSession session, MediaProperties properties,
+    Track track, uint64_t revision) {
+    auto cancel = co_await winrt::get_cancellation_token();
+    cancel.enable_propagation();
+    co_await winrt::resume_background();
+
+    // Alguns players anunciam a faixa antes de disponibilizar a capa.
+    using namespace std::chrono_literals;
+    for (auto delay : { 0ms, 60ms, 140ms, 300ms, 600ms }) {
+        if (delay != 0ms) co_await winrt::resume_after(delay);
+        if (cancel()) co_return;
+        try {
+            if (delay != 0ms) {
+                properties = co_await session.TryGetMediaPropertiesAsync();
+                if (!properties || TrackFrom(properties) != track) co_return;
+            }
+            auto thumbnail = properties.Thumbnail();
+            if (!thumbnail) continue;
+            auto stream = co_await thumbnail.OpenReadAsync();
+            if (!stream) continue;
+            std::vector<BYTE> pixels;
+            UINT width = 0, height = 0;
+            if (!DecodeThumb(stream, pixels, width, height)) continue;
+            auto tint = ArtTint(pixels);
+            {
+                std::lock_guard<std::mutex> lock(g_mmx);
+                if (cancel() || revision != g_artRevision || g_mRebind) co_return;
+                if (width == g_md.aw && height == g_md.ah && pixels == g_md.art) co_return;
+                g_md.art = std::move(pixels);
+                g_md.aw = width;
+                g_md.ah = height;
+                g_md.tint = tint;
+                ++g_md.artGen;
+            }
+            if (g_wnd) PostMessageW(g_wnd, WM_IL_MEDIA, 0, 0);
+            co_return;
+        } catch (const winrt::hresult_error&) {
+            if (cancel()) co_return;
+        }
+    }
+}
+
 void MediaThread() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     wmc::GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
@@ -239,15 +297,21 @@ void MediaThread() {
         mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
         mgr.CurrentSessionChanged([](auto&&, auto&&) { MediaWake(true); });
     } catch (...) { Log(L"ilha: sem acesso aos controles de mídia do Windows"); return; }
-    std::wstring lastKey;
+    Track lastTrack;
+    winrt::Windows::Foundation::IAsyncAction artwork{ nullptr };
     for (;;) {
-        bool rebind; std::vector<Cmd> cmds;
+        bool rebind, propertiesChanged;
+        std::vector<Cmd> cmds;
         {
             std::unique_lock<std::mutex> l(g_mmx);
             g_mcv.wait(l, [] { return g_mWake; });
             g_mWake = false; rebind = g_mRebind; g_mRebind = false; cmds.swap(g_cmds);
+            propertiesChanged = g_mProperties;
+            g_mProperties = false;
         }
         Media out;
+        MediaProperties properties{ nullptr };
+        Track track;
         try {
             if (rebind) {
                 if (ses) {
@@ -255,7 +319,7 @@ void MediaThread() {
                 }
                 ses = mgr.GetCurrentSession();
                 if (ses) {
-                    tProp = ses.MediaPropertiesChanged([](auto&&, auto&&) { MediaWake(false); });
+                    tProp = ses.MediaPropertiesChanged([](auto&&, auto&&) { MediaWake(false, true); });
                     tPlay = ses.PlaybackInfoChanged([](auto&&, auto&&) { MediaWake(false); });
                     tTime = ses.TimelinePropertiesChanged([](auto&&, auto&&) { MediaWake(false); });
                 }
@@ -282,49 +346,52 @@ void MediaThread() {
                 if (auto ctl = pi.Controls()) out.canShuffle = ctl.IsShuffleEnabled();
                 if (auto sh = pi.IsShuffleActive()) out.shuffle = sh.Value();
                 out.aumid = ses.SourceAppUserModelId().c_str();
-                auto p = ses.TryGetMediaPropertiesAsync().get();
-                if (!p) throw winrt::hresult_error(E_POINTER);
-                out.title = p.Title().c_str();
-                out.artist = p.Artist().c_str();
+                properties = ses.TryGetMediaPropertiesAsync().get();
+                if (!properties) throw winrt::hresult_error(E_POINTER);
+                track = TrackFrom(properties);
+                out.title = track.title.c_str();
+                out.artist = track.artist.c_str();
                 if (out.title.empty()) out.has = false;  // sessão sem nada (aba do navegador parada)
-                auto tl = ses.GetTimelineProperties();
-                if (!tl) throw winrt::hresult_error(E_POINTER);
-                double start = tl.StartTime().count() / 1e7, end = tl.EndTime().count() / 1e7, pos = tl.Position().count() / 1e7;
-                out.start = start;
-                out.len = std::max(0.0, end - start);
-                pos -= start;
-                if (out.playing && out.len > 0) {  // o app avisa a posição de vez em quando: soma o tempo desde o aviso
-                    double age = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
-                    if (age > 0 && age < 6 * 3600) pos += age;
+                if (auto tl = ses.GetTimelineProperties()) {
+                    out.start = tl.StartTime().count() / 1e7;
+                    out.len = std::max(0.0, tl.EndTime().count() / 1e7 - out.start);
+                    double pos = tl.Position().count() / 1e7 - out.start;
+                    if (out.playing && out.len > 0) {
+                        double age = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
+                        if (age > 0 && age < 6 * 3600) pos += age;
+                    }
+                    out.pos = std::clamp(pos, 0.0, out.len);
                 }
-                out.pos = std::clamp(pos, 0.0, std::max(out.len, 0.0));
                 out.at = anim::Now();
-                std::wstring key = out.title + L"\x1f" + out.artist + L"\x1f" + out.aumid;
-                bool needArt;
-                { std::lock_guard<std::mutex> l(g_mmx); needArt = key != lastKey || g_md.art.empty(); }
-                if (out.has && needArt) {
-                    std::vector<BYTE> px; UINT w = 0, h = 0;
-                    bool thumb = (bool)p.Thumbnail();
-                    if (DecodeThumb(p, px, w, h)) { out.tint = ArtTint(px); out.art = std::move(px); out.aw = w; out.ah = h; }
-                    else if (key != lastKey) Log(L"ilha: '%ls' sem capa (%ls)", out.title.c_str(), thumb ? L"não decodificou" : L"o app não mandou");
-                }
-                std::lock_guard<std::mutex> l(g_mmx);
-                if (out.has && needArt && (!out.art.empty() || key != lastKey)) {  // faixa nova (ou a capa chegou depois)
-                    g_md.art = std::move(out.art); g_md.aw = out.aw; g_md.ah = out.ah; g_md.tint = out.tint; g_md.artGen++;
-                }
-                if (out.has) lastKey = key;
-                g_md.has = out.has; g_md.playing = out.playing; g_md.shuffle = out.shuffle; g_md.canShuffle = out.canShuffle;
-                g_md.title = out.title; g_md.artist = out.artist; g_md.aumid = out.aumid;
-                g_md.pos = out.pos; g_md.len = out.len; g_md.start = out.start; g_md.at = out.at;
-            } else {
-                std::lock_guard<std::mutex> l(g_mmx);
-                g_md.has = g_md.playing = false;
             }
         } catch (...) {
-            std::lock_guard<std::mutex> l(g_mmx);
-            g_md.has = g_md.playing = false;
+            out.has = out.playing = false;
         }
+        bool changed, refresh;
+        uint64_t revision;
+        bool hasMedia = out.has;
+        {
+            std::lock_guard<std::mutex> lock(g_mmx);
+            changed = rebind || out.has != g_md.has || (out.has && track != lastTrack);
+            refresh = changed || propertiesChanged;
+            if (refresh) ++g_artRevision;
+            revision = g_artRevision;
+            if (!changed) {
+                out.art = std::move(g_md.art);
+                out.aw = g_md.aw;
+                out.ah = g_md.ah;
+                out.tint = g_md.tint;
+            }
+            out.artGen = g_md.artGen + (changed && !g_md.art.empty());
+            g_md = std::move(out);
+        }
+        lastTrack = track;
         if (g_wnd) PostMessageW(g_wnd, WM_IL_MEDIA, 0, 0);
+        if (refresh) {
+            if (artwork) artwork.Cancel();
+            if (hasMedia) artwork = LoadArtwork(ses, properties, track, revision);
+            else artwork = nullptr;
+        }
     }
 }
 
