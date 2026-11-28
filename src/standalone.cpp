@@ -28,6 +28,8 @@ constexpr UINT VolumeChanged = WM_APP + 4;
 constexpr UINT TrayId = 1;
 constexpr int ToggleVisibilityHotkey = 1;
 constexpr int SearchHotkeyId = 2;
+constexpr int SearchHotkeyAlternateId = 3;
+int activeSearchHotkeyId = SearchHotkeyId;
 constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
@@ -303,7 +305,7 @@ void ShowMenu(HWND owner, MenuPage page = MenuPage::All) {
     if (page == MenuPage::All) {
         add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
         add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
-        add(ShowLyrics, L"Show lyrics (LRCLIB)", shell::Setting(L"lyrics", L"1") == L"1");
+        add(ShowLyrics, L"Show lyrics", shell::Setting(L"lyrics", L"1") == L"1");
         startsWithWindows = StartsWithWindows();
         add(StartWithWindows, L"Start with &Windows", startsWithWindows);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -361,7 +363,10 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_HOTKEY:
         if (w == ToggleVisibilityHotkey) { ilha::ToggleVisibility(); return 0; }
-        if (w == SearchHotkeyId) { ilha::OpenQuickSearch(); return 0; }
+        if (searchHotkeyRegistered && w == static_cast<WPARAM>(activeSearchHotkeyId)) {
+            ilha::OpenQuickSearch();
+            return 0;
+        }
         break;
     case WM_TIMER:
         ilha::SetFullscreen(locked);
@@ -376,6 +381,12 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         ilha::SetFullscreen(locked);
         return 0;
     case WM_DISPLAYCHANGE: ilha::Reload(); return 0;
+    case WM_SETTINGCHANGE: {
+        BOOL animate = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0))
+            anim::reduceMotion = !animate;
+        break;
+    }
     case TrayMessage:
         if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) ShowMenu(window);
         return 0;
@@ -388,7 +399,7 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_DESTROY:
         quick::Hide();
         if (visibilityHotkeyRegistered) UnregisterHotKey(window, ToggleVisibilityHotkey);
-        if (searchHotkeyRegistered) UnregisterHotKey(window, SearchHotkeyId);
+        if (searchHotkeyRegistered) UnregisterHotKey(window, activeSearchHotkeyId);
         DisconnectVolume();
         if (watchDevices) audio->UnregisterEndpointNotificationCallback(audioEvents.as<IMMNotificationClient>().get());
         WTSUnRegisterSessionNotification(window);
@@ -417,20 +428,23 @@ bool quick::SetSearchHotkey(UINT modifiers, UINT vk, std::wstring& status) {
         status = L"Press a modifier (Ctrl/Alt/Shift) + key.";
         return false;
     }
-    if (searchHotkeyRegistered) UnregisterHotKey(host, SearchHotkeyId);
-    if (RegisterHotKey(host, SearchHotkeyId, modifiers | MOD_NOREPEAT, vk)) {
-        searchHotkeyMod = modifiers;
-        searchHotkeyVk = vk;
+    const bool unchanged = searchHotkeyRegistered && modifiers == searchHotkeyMod && vk == searchHotkeyVk;
+    if (!unchanged) {
+        const int nextId = activeSearchHotkeyId == SearchHotkeyId ? SearchHotkeyAlternateId : SearchHotkeyId;
+        if (!RegisterHotKey(host, nextId, modifiers | MOD_NOREPEAT, vk)) {
+            status = L"Could not register " + FormatHotkey(modifiers, vk) + L". Try another shortcut.";
+            return false;
+        }
+        if (searchHotkeyRegistered) UnregisterHotKey(host, activeSearchHotkeyId);
+        activeSearchHotkeyId = nextId;
         searchHotkeyRegistered = true;
-        Set(L"search_hotkey_mod", std::to_wstring(modifiers).c_str());
-        Set(L"search_hotkey_vk", std::to_wstring(vk).c_str());
-        status = L"Shortcut updated to " + FormatHotkey(modifiers, vk) + L".";
-        return true;
     }
-    if (searchHotkeyRegistered)
-        searchHotkeyRegistered = RegisterHotKey(host, SearchHotkeyId, searchHotkeyMod | MOD_NOREPEAT, searchHotkeyVk) != FALSE;
-    status = FormatHotkey(modifiers, vk) + L" is already used by another app.";
-    return false;
+    searchHotkeyMod = modifiers;
+    searchHotkeyVk = vk;
+    Set(L"search_hotkey_mod", std::to_wstring(modifiers).c_str());
+    Set(L"search_hotkey_vk", std::to_wstring(vk).c_str());
+    status = L"Search shortcut: " + FormatHotkey(modifiers, vk);
+    return true;
 }
 
 namespace {
@@ -510,6 +524,10 @@ void quick::ToggleMute() {
 }
 void quick::ChooseTheme(HWND owner) { ShowMenu(owner, MenuPage::Theme); }
 void quick::OpenAutoHide(HWND owner) { ShowMenu(owner, MenuPage::AutoHide); }
+
+bool quick::SaveButtonLayout(const std::wstring& value) {
+    return WritePrivateProfileStringW(L"Notch", L"button_layout", value.c_str(), config.c_str()) != 0;
+}
 void quick::SetNotchStyle(int style) {
     Set(L"ilha_estilo", style == 2 ? L"notificacao" : style == 1 ? L"ilha" : L"notch");
     ilha::Reload();

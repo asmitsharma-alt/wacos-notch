@@ -168,6 +168,12 @@ float g_bars[4];
 float g_paintedBars[4];
 double g_lastMediaPaint;
 const std::wstring* g_paintedLyric;
+const lyrics::Line* g_paintedLine;
+const lyrics::Line* g_outgoingLine;
+double g_paintedLyricTime = -1;
+constexpr double LyricTransitionMs = 150;
+bool g_lyricTransition;
+bool g_lyricCreditsOpen;
 bool g_eqTimer, g_tickTimer, g_statsTimer;
 
 // ---- Transferência (só na memória) e Estante do aplicativo independente.
@@ -181,7 +187,8 @@ struct Stats { std::deque<float> cpu, mem, net; float cpuNow = 0, memNow = 0; do
 ULONGLONG g_lastIdle, g_lastKern, g_lastUser; double g_lastNetAt;
 
 // ---- interação
-enum HitId { H_NONE, H_TAB, H_GEAR, H_PREV, H_PLAY, H_NEXT, H_SHUF, H_OUT, H_SEEK, H_ART, H_LYRIC, H_PRESET, H_TPAUSE, H_TSTOP, H_TPLUS,
+enum HitId { H_NONE, H_TAB, H_HEADER_ACTION, H_GEAR, H_PREV, H_PLAY, H_NEXT, H_SHUF, H_OUT, H_SEEK, H_ART, H_LYRIC,
+             H_LYRIC_CREDITS, H_LYRIC_CREDIT, H_PRESET, H_TPAUSE, H_TSTOP, H_TPLUS,
              H_CLIP, H_CLIPCLR, H_SHELF, H_SHELFCLR };
 struct Hit { HitId id; D2D1_RECT_F r; int arg = 0; };
 std::vector<Hit> g_hits;
@@ -272,12 +279,29 @@ Track TrackFrom(const MediaProperties& properties) {
     return { properties.Title(), properties.Artist(), properties.AlbumTitle(), properties.TrackNumber() };
 }
 
-void LyricsThread() {
+void LyricsThread(std::vector<lyrics::Provider> providers, std::wstring contact = {}) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    std::deque<std::pair<lyrics::Track, std::shared_ptr<const lyrics::Sheet>>> cache;
+    using Clock = std::chrono::steady_clock;
+    struct CachedLyrics {
+        lyrics::Track track;
+        std::shared_ptr<const lyrics::Sheet> sheet;
+        Clock::time_point expires;
+    };
+    std::deque<CachedLyrics> cache;
     uint64_t revision = 0;
-    auto nextRequest = std::chrono::steady_clock::time_point::min();
+    std::vector<Clock::time_point> nextRequest(providers.size(), Clock::time_point::min());
     using namespace std::chrono_literals;
+    const auto quality = [](const std::shared_ptr<const lyrics::Sheet>& sheet) {
+        return sheet ? sheet->Quality() : lyrics::Timing::None;
+    };
+    auto publish = [&](const std::shared_ptr<const lyrics::Sheet>& sheet) {
+        {
+            std::lock_guard<std::mutex> lock(g_mmx);
+            if (revision != g_lyricsRevision || quality(sheet) <= quality(g_md.lyricSheet)) return;
+            g_md.lyricSheet = sheet;
+        }
+        if (g_wnd) PostMessageW(g_wnd, WM_IL_MEDIA, 0, 0);
+    };
     for (;;) {
         std::optional<lyrics::Track> track;
         {
@@ -287,30 +311,46 @@ void LyricsThread() {
             track = g_lyricsTrack;
         }
         if (!track) continue;
-        auto entry = std::find_if(cache.begin(), cache.end(), [&](const auto& item) { return item.first == *track; });
-        std::shared_ptr<const lyrics::Sheet> sheet;
+        auto now = Clock::now();
+        std::erase_if(cache, [&](const auto& item) { return item.expires <= now; });
+        auto entry = std::find_if(cache.begin(), cache.end(), [&](const auto& item) { return item.track == *track; });
         if (entry != cache.end()) {
-            sheet = entry->second;
-        } else {
+            publish(entry->sheet);
+            continue;
+        }
+
+        std::shared_ptr<const lyrics::Sheet> best;
+        auto expires = Clock::time_point::max();
+        bool complete = true;
+        for (size_t i = 0; i < providers.size(); ++i) {
+            const auto provider = providers[i];
             {
-                std::unique_lock<std::mutex> lock(g_mmx);
-                if (g_lyricsWake.wait_until(lock, nextRequest, [&] { return revision != g_lyricsRevision; })) continue;
+                std::lock_guard<std::mutex> lock(g_mmx);
+                const auto displayed = quality(g_md.lyricSheet);
+                if (revision != g_lyricsRevision || displayed == lyrics::Timing::Word ||
+                    (provider == lyrics::Provider::Genius && displayed != lyrics::Timing::None)) {
+                    complete = false;
+                    break;
+                }
             }
-            auto result = lyrics::Find(*track);
-            nextRequest = std::chrono::steady_clock::now() + std::max(250ms,
-                std::chrono::duration_cast<std::chrono::milliseconds>(result.retryAfter));
-            sheet = std::move(result.sheet);
-            if (result.cacheable) {
-                if (cache.size() == 32) cache.pop_front();
-                cache.emplace_back(*track, sheet);
+            if (Clock::now() < nextRequest[i]) {
+                expires = std::min(expires, nextRequest[i]);
+                continue;
             }
+            auto result = lyrics::Find(*track, provider, contact);
+            nextRequest[i] = Clock::now() + result.retryAfter;
+            if (!result.cacheable)
+                expires = std::min(expires, std::max(nextRequest[i], Clock::now() + 20s));
+            if (quality(result.sheet) > quality(best)) {
+                best = std::move(result.sheet);
+                publish(best);
+            }
+            if (quality(best) == lyrics::Timing::Word) break;
         }
-        {
-            std::lock_guard<std::mutex> lock(g_mmx);
-            if (revision != g_lyricsRevision) continue;
-            g_md.lyricSheet = std::move(sheet);
+        if (complete || quality(best) == lyrics::Timing::Word) {
+            if (cache.size() == 8) cache.pop_front();
+            cache.push_back({ *track, std::move(best), expires });
         }
-        if (g_wnd) PostMessageW(g_wnd, WM_IL_MEDIA, 0, 0);
     }
 }
 
@@ -467,7 +507,7 @@ void MediaThread() {
             } else {
                 g_lyricsTrack = std::move(lookup);
                 ++g_lyricsRevision;
-                g_lyricsWake.notify_one();
+                g_lyricsWake.notify_all();
             }
             g_md = std::move(out);
         }
@@ -485,7 +525,11 @@ void MediaStart() {
     if (g_mThread) return;
     g_mThread = true;
     { std::lock_guard<std::mutex> l(g_mmx); g_mWake = g_mRebind = true; }
-    std::thread(LyricsThread).detach();
+    using P = lyrics::Provider;
+    std::thread(LyricsThread, std::vector{ P::Lrclib }, std::wstring{}).detach();
+    std::thread(LyricsThread, std::vector{ P::BetterLyrics, P::Unison }, std::wstring{}).detach();
+    std::thread(LyricsThread, std::vector{ P::LrcRed, P::BiniLyrics, P::LyricsPlus, P::Genius },
+                shell::Setting(L"lyrics_contact_email", L"")).detach();
     std::thread(MediaThread).detach();
 }
 
@@ -601,12 +645,12 @@ bool StepBars() {
     static const float freq[4] = { 7.3f, 9.1f, 5.7f, 8.3f }, ph[4] = { 0.3f, 1.9f, 3.1f, 4.4f };
     float peak = g_m.playing ? Peak() : 0;
     float level = peak > 0.002f ? std::clamp(0.45f + std::sqrt(peak) * 0.8f, 0.f, 1.f) : 0;
-    const float smoothing = 1 - std::exp(-dt / 70.f);
+    const float smoothing = 1 - std::exp(-dt / 52.f);
     bool changed = false;
     for (int i = 0; i < 4; i++) {
         float target = level > 0 ? level * (0.4f + 0.6f * std::fabs(std::sin(t * freq[i] + ph[i]))) : 0.18f;
         g_bars[i] += (target - g_bars[i]) * smoothing;
-        changed |= std::abs(g_bars[i] - g_paintedBars[i]) >= 0.035f;
+        changed |= std::abs(g_bars[i] - g_paintedBars[i]) >= 0.02f;
     }
     return changed;
 }
@@ -861,10 +905,12 @@ Size SizeOf(Mode m) {
         mediaWidth = std::clamp(g_lyricWidth + (g_tRun ? 118.f : 78.f) + priv, mediaWidth, WMAX - 28);
     const bool quickPage = m == M_OPEN && g_tab == TAB_QUICK;
     const auto qSize = quick::DesiredSize();
-    float openWidth = quickPage ? qSize.width + 22.f : OPEN_W;
+    float openWidth = quickPage ? std::max(OPEN_W, qSize.width + 22.f) : OPEN_W;
     float bodyHeight = quickPage ? qSize.height + 14.f : BODY_H;
-    if (m == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet)
+    if (m == M_OPEN && g_tab == TAB_HOME && g_m.lyricSheet) {
         openWidth = std::clamp(g_lyricWidth + 106.f, OPEN_W, WMAX - 68);
+        if (g_m.lyricSheet->credit && g_lyricCreditsOpen) bodyHeight += 18;
+    }
     if (Notch()) {
         const float H = g_barPt;
         if (liquid::Leopard()) {  // o HUD do 10.5 pendurado reto da barra (sem as orelhas do entalhe moderno), cantos de painel 6/10
@@ -951,7 +997,7 @@ void UpdateTimers() {
     };
     bool eq = !g_running && g_shown && g_m.has && (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) &&
               (g_m.playing || std::any_of(std::begin(g_bars), std::end(g_bars), [](float b) { return std::fabs(b - 0.18f) > 0.01f; }));
-    watch(TM_EQ, 42, eq, g_eqTimer);
+    watch(TM_EQ, 33, eq, g_eqTimer);
     bool showTimer = g_shown && (g_mode == M_TIMER || g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_TIMER));
     watch(TM_TICK, 250, showTimer && g_tRun && !g_tPaused, g_tickTimer);
     bool stats = g_shown && g_mode == M_OPEN && g_tab == TAB_STATS;
@@ -1114,7 +1160,8 @@ void Sym(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* name, 
 }
 D2D1_RECT_F Around(float cx, float cy, float w, float h) { return D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2); }
 void AddHit(HitId id, D2D1_RECT_F r, int arg = 0) { g_hits.push_back({ id, r, arg }); }
-bool Hover(HitId id, int arg = 0) { return g_hoverHit == id && (g_hoverArg == arg || id != H_CLIP && id != H_SHELF && id != H_TAB && id != H_PRESET); }
+bool Hover(HitId id, int arg = 0) { return g_hoverHit == id && (g_hoverArg == arg ||
+    id != H_CLIP && id != H_SHELF && id != H_TAB && id != H_HEADER_ACTION && id != H_PRESET); }
 
 void DrawArt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float rad) {
     if (g_art) {
@@ -1239,16 +1286,12 @@ void DrawProgressT(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F
 }
 
 // ---- abas
-const wchar_t TAB_GLYPH[TAB_N] = { 0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE9E9 };
-const wchar_t* TAB_NAME[TAB_N] = { L"Início", L"Timer", L"Transferência", L"Estante", L"Sistema", L"Quick Controls" };
-
 // b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus, como as abas do Atoll
 void DrawHeader(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b) {
     float H = HeadH(), cy = b.top + H / 2 + (Notch() ? 0 : 2);
     float x = b.left + 12;
-    for (int i = 0; i < TAB_N; i++) {
+    auto drawButton = [&](HitId hit, int id, wchar_t glyph, bool on, bool available) {
         D2D1_RECT_F r = D2D1::RectF(x, cy - 9, x + 24, cy + 9);
-        bool on = g_tab == i;
         if (on && g_theme == TH_LEOPARD) {  // o segmento escolhido em gel azul Aqua
             float rr = 5;
             br->SetColor(D2D1::ColorF(0.16f, 0.42f, 0.92f, 1));
@@ -1257,26 +1300,160 @@ void DrawHeader(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b)
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, (r.top + r.bottom) / 2), rr - 1, rr - 1), br);
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.5f));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(r, rr, rr), br, 0.75f);
-        } else if (on || Hover(H_TAB, i)) Chip(dc, br, r, ChipR(18), on ? 1.f : 0.f);
-        Glyph(dc, br, TAB_GLYPH[i], g_tfIconS, r, on ? WHITE : GRAY);
-        AddHit(H_TAB, r, i);
+        } else if (on || (available && Hover(hit, id))) Chip(dc, br, r, ChipR(18), on ? 1.f : 0.f);
+        const auto ink = on ? WHITE : available ? GRAY : GRAY2;
+        if (hit == H_HEADER_ACTION) {
+            br->SetColor(ink);
+            quick::DrawHeaderIcon(dc, br, static_cast<quick::Action>(id), r, g_lyricsEnabled);
+        } else {
+            Glyph(dc, br, glyph, g_tfIconS, r, ink);
+        }
+        if (available) AddHit(hit, r, id);
         x += 27;
+    };
+    for (auto action : quick::HeaderActions()) {
+        using A = quick::Action;
+        const bool on = (action == A::Home && g_tab == TAB_HOME) || (action == A::Timer && g_tab == TAB_TIMER) ||
+            (action == A::Clipboard && g_tab == TAB_CLIP) || (action == A::Shelf && g_tab == TAB_SHELF) ||
+            (action == A::System && g_tab == TAB_STATS);
+        drawButton(H_HEADER_ACTION, static_cast<int>(action), 0, on, quick::ActionAvailable(action));
     }
+    drawButton(H_TAB, TAB_QUICK, 0xE9E9, g_tab == TAB_QUICK, true);
     D2D1_RECT_F gr = D2D1::RectF(b.right - 12 - 22, cy - 9, b.right - 12, cy + 9);
     if (Hover(H_GEAR)) Chip(dc, br, gr, ChipR(18), 1);
     Glyph(dc, br, 0xE713, g_tfIconS, gr, GRAY);
     AddHit(H_GEAR, gr);
 }
 
-const std::wstring* CurrentLyric(bool allowPlain) {
+const lyrics::Line* CurrentLine(double milliseconds) {
     if (!g_m.lyricSheet) return nullptr;
-    const auto& sheet = *g_m.lyricSheet;
-    if (sheet.synced.empty())
-        return allowPlain && g_lyricsScroll < sheet.plain.size() ? &sheet.plain[g_lyricsScroll] : nullptr;
-    double milliseconds = PlaybackPosition() * 1000;
-    auto next = std::upper_bound(sheet.synced.begin(), sheet.synced.end(), milliseconds,
+    const auto& lines = g_m.lyricSheet->synced;
+    auto next = std::upper_bound(lines.begin(), lines.end(), milliseconds,
                                  [](double time, const auto& line) { return time < line.milliseconds; });
-    return next != sheet.synced.begin() && !std::prev(next)->text.empty() ? &std::prev(next)->text : nullptr;
+    while (next != lines.begin()) {
+        const auto& line = *--next;
+        if (!line.end || milliseconds < line.end) return line.text.empty() ? nullptr : &line;
+    }
+    return nullptr;
+}
+
+const std::wstring* CurrentLyric(bool allowPlain, const lyrics::Line* line) {
+    if (line) return &line->text;
+    if (!allowPlain || !g_m.lyricSheet || g_lyricsScroll >= g_m.lyricSheet->plain.size()) return nullptr;
+    return &g_m.lyricSheet->plain[g_lyricsScroll];
+}
+
+void ResetLyricAnimation() {
+    g_paintedLine = g_outgoingLine = nullptr;
+    g_paintedLyric = nullptr;
+    g_paintedLyricTime = -1;
+    g_lyricTransition = false;
+}
+
+void SampleLyricFrame() {
+    const double time = PlaybackPosition() * 1000;
+    const auto* line = CurrentLine(time);
+    const bool expanded = g_mode == M_OPEN && g_tab == TAB_HOME;
+    if (!expanded || anim::reduceMotion || !g_m.playing || !line || !line->end ||
+        time >= line->milliseconds + LyricTransitionMs || time < g_paintedLyricTime) {
+        g_outgoingLine = nullptr;
+        g_lyricTransition = false;
+    } else if (line != g_paintedLine) {
+        g_lyricTransition = g_paintedLyricTime >= 0 && g_paintedLyricTime < line->milliseconds &&
+                            time - g_paintedLyricTime <= LyricTransitionMs;
+        g_outgoingLine = g_lyricTransition ? g_paintedLine : nullptr;
+    }
+    g_paintedLine = line;
+    g_paintedLyricTime = time;
+    g_paintedLyric = CurrentLyric(expanded, line);
+}
+
+bool LyricNeedsPaint(bool expanded) {
+    const double time = PlaybackPosition() * 1000;
+    const auto* line = CurrentLine(time);
+    if (CurrentLyric(expanded, line) != g_paintedLyric) return true;
+    if (!line || time == g_paintedLyricTime) return false;
+    if (expanded && g_lyricTransition) return true;
+    const auto [before, after] = std::minmax(time, g_paintedLyricTime);
+    return std::any_of(line->spans.begin(), line->spans.end(), [&](const auto& span) {
+        return span.begin < after && span.end > before;
+    });
+}
+
+void DrawSyncedLyric(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const lyrics::Line& line,
+                     IDWriteTextFormat* format, D2D1_RECT_F bounds, double milliseconds, float opacity) {
+    auto ink = MediaInk();
+    ink.a *= opacity;
+    if (line.spans.empty() || !format || bounds.right <= bounds.left) {
+        Text(dc, br, line.text, format, bounds, ink);
+        return;
+    }
+    winrt::com_ptr<IDWriteTextLayout> layout;
+    if (FAILED(ui::dw->CreateTextLayout(line.text.c_str(), static_cast<UINT32>(line.text.size()), format,
+                                       bounds.right - bounds.left, bounds.bottom - bounds.top, layout.put()))) {
+        Text(dc, br, line.text, format, bounds, ink);
+        return;
+    }
+    for (wchar_t ch : line.text) {
+        WORD direction = 0;
+        if (!GetStringTypeW(CT_CTYPE2, &ch, 1, &direction)) continue;
+        if (direction == C2_LEFTTORIGHT) break;
+        if (direction == C2_RIGHTTOLEFT) {
+            layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            break;
+        }
+    }
+    winrt::com_ptr<ID2D1SolidColorBrush> highlight;
+    if (FAILED(dc->CreateSolidColorBrush(ink, highlight.put()))) {
+        Text(dc, br, line.text, format, bounds, ink);
+        return;
+    }
+    for (const auto& span : line.spans) {
+        if (span.end <= milliseconds)
+            layout->SetDrawingEffect(highlight.get(), { span.offset, span.length });
+    }
+    ink.a *= 0.52f;
+    br->SetColor(ink);
+    const auto origin = D2D1::Point2F(bounds.left, bounds.top);
+    dc->DrawTextLayout(origin, layout.get(), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    for (const auto& span : line.spans) {
+        if (milliseconds <= span.begin || milliseconds >= span.end) continue;
+        DWRITE_HIT_TEST_METRICS metrics[8];
+        UINT32 count = 0;
+        if (FAILED(layout->HitTestTextRange(span.offset, span.length, origin.x, origin.y,
+                                            metrics, ARRAYSIZE(metrics), &count))) continue;
+        float width = 0;
+        for (UINT32 i = 0; i < count; ++i) width += metrics[i].width;
+        float remaining = width * static_cast<float>((milliseconds - span.begin) / (span.end - span.begin));
+        for (UINT32 i = 0; i < count && remaining > 0; ++i) {
+            const auto& run = metrics[i];
+            const float filled = std::min(remaining, run.width);
+            remaining -= filled;
+            const float start = run.left + (run.bidiLevel % 2 ? run.width - filled : 0);
+            const auto clip = D2D1::RectF(std::max(bounds.left, start), bounds.top,
+                                         std::min(bounds.right, start + filled), bounds.bottom);
+            if (!run.isText || clip.left >= clip.right) continue;
+            dc->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc->DrawTextLayout(origin, layout.get(), highlight.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->PopAxisAlignedClip();
+        }
+    }
+}
+
+void DrawLyricCredits(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F row,
+                      const lyrics::Credit& credit) {
+    if (!g_tfSmall) return;
+    const auto& source = credit.sourceName;
+    const float gap = 12;
+    const float width = ui::TextWidth(g_tfSmall, source) + 2;
+    const auto sourceRect = D2D1::RectF(row.left, row.top, row.left + width, row.bottom);
+    const auto submitterRect = D2D1::RectF(sourceRect.right + gap, row.top, row.right, row.bottom);
+    Text(dc, br, source, g_tfSmall, sourceRect, MediaInk());
+    AddHit(H_LYRIC_CREDIT, sourceRect, 0);
+    if (!credit.submitterUrl.empty()) {
+        Text(dc, br, credit.submitterName, g_tfSmall, submitterRect, MediaInk());
+        AddHit(H_LYRIC_CREDIT, submitterRect, 1);
+    }
 }
 
 void UpdateLyricWidth() {
@@ -1328,9 +1505,27 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
     Text(dc, br, has ? g_m.title : Tr(L"Nada tocando"), g_tfTitle, D2D1::RectF(art.right + 9, y0 + 3, R - 24, y0 + 20), WHITE);
     if (has) {
         auto subtitle = D2D1::RectF(art.right + 9, y0 + 20, R - 24, y0 + 37);
-        auto lyric = CurrentLyric(true);
+        auto line = g_paintedLine;
+        auto lyric = CurrentLyric(true, line);
         if (lyric) {
-            Text(dc, br, *lyric, g_tfLyric, subtitle, MediaInk());
+            if (line && g_lyricTransition) {
+                const float t = anim::EaseOut(std::clamp(
+                    static_cast<float>((g_paintedLyricTime - line->milliseconds) / LyricTransitionMs), 0.f, 1.f));
+                const float height = subtitle.bottom - subtitle.top;
+                auto shifted = [&](float dy) {
+                    return D2D1::RectF(subtitle.left, subtitle.top + dy, subtitle.right, subtitle.bottom + dy);
+                };
+                dc->PushAxisAlignedClip(subtitle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if (g_outgoingLine)
+                    DrawSyncedLyric(dc, br, *g_outgoingLine, g_tfLyric, shifted(-height * t),
+                                    std::min<double>(g_paintedLyricTime, g_outgoingLine->end), 1 - t);
+                DrawSyncedLyric(dc, br, *line, g_tfLyric, shifted(height * (1 - t)), g_paintedLyricTime, t);
+                dc->PopAxisAlignedClip();
+            } else if (line) {
+                DrawSyncedLyric(dc, br, *line, g_tfLyric, subtitle, g_paintedLyricTime, 1);
+            } else {
+                Text(dc, br, *lyric, g_tfLyric, subtitle, MediaInk());
+            }
             if (!g_m.lyricSheet->plain.empty()) AddHit(H_LYRIC, subtitle);
         } else {
             Text(dc, br, g_m.artist, g_tfSub, subtitle, GRAY);
@@ -1373,6 +1568,14 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
         }
         }
         if (live) AddHit(bt.id, r);
+    }
+    if (g_m.lyricSheet && g_m.lyricSheet->credit) {
+        const auto info = Around(R - 8, cy, 22, 22);
+        if (Hover(H_LYRIC_CREDITS) || g_lyricCreditsOpen) Chip(dc, br, info, 11, 1);
+        Glyph(dc, br, 0xE946, g_tfIconS, info, g_lyricCreditsOpen ? MediaInk() : GRAY);
+        AddHit(H_LYRIC_CREDITS, info);
+        if (g_lyricCreditsOpen)
+            DrawLyricCredits(dc, br, D2D1::RectF(L, y0 + 100, R, y0 + 117), *g_m.lyricSheet->credit);
     }
 }
 
@@ -1555,10 +1758,10 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
         if (g_tRun) Text(dc, br, Clock(TimerLeft() / 1000), g_tfWingR, D2D1::RectF(wingR - 60, cy - 8, wingR, cy + 8), ORANGE);
         else DrawBars(dc, br, D2D1::RectF(wingR - 18, cy - 6, wingR, cy + 6));
         DrawPrivDot(dc, br, closedBox);
-        if (m == M_MEDIA)
-            if (auto lyric = CurrentLyric(false))
-                Text(dc, br, *lyric, g_tfLyricC,
-                     D2D1::RectF(wingL + 25, cy - 9, wingR - (g_tRun ? 66 : 27), cy + 9), MediaInk());
+        if (m == M_MEDIA && g_paintedLine)
+            DrawSyncedLyric(dc, br, *g_paintedLine, g_tfLyricC,
+                            D2D1::RectF(wingL + 25, cy - 9, wingR - (g_tRun ? 66 : 27), cy + 9),
+                            g_paintedLyricTime, 1);
         break;
     }
     case M_HUD: {
@@ -1596,18 +1799,18 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
     }
     case M_OPEN: {
         D2D1_MATRIX_3X2_F old; dc->GetTransform(&old);
-        float eh = anim::EaseOut(std::clamp((float)((t - 30) / 170), 0.f, 1.f));
+        auto smoothOut = [](float u) { return anim::Bezier(u, 0.22f, 1.f, 0.36f, 1.f); };
+        float eh = smoothOut(std::clamp((float)((t - 20) / 160), 0.f, 1.f));
         if (eh < 1) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), eh), nullptr);
-        const float hw = g_tab == TAB_QUICK ? OPEN_W : (b.right - b.left);
         const float mid = (b.left + b.right) * 0.5f;
-        const D2D1_RECT_F hb = { mid - hw * 0.5f, b.top, mid + hw * 0.5f, b.bottom };
+        const D2D1_RECT_F hb = { mid - OPEN_W * 0.5f, b.top, mid + OPEN_W * 0.5f, b.bottom };
         DrawHeader(dc, br, hb);
         if (eh < 1) dc->PopLayer();
         float y0 = b.top + HeadH() + (Notch() ? 2 : 4);
         // o corpo entra descendo 8 pt e crescendo de 96% (o "blurReplace" do Atoll sem o desfoque) e, ao trocar de aba,
         // deslizando para o lado
-        float eb = anim::EaseOut(std::clamp((float)((t - 70) / 230), 0.f, 1.f));
-        float et = anim::EaseOut(std::clamp((float)((anim::Now() - g_tabAt) / 220), 0.f, 1.f));
+        float eb = smoothOut(std::clamp((float)((t - 40) / 220), 0.f, 1.f));
+        float et = smoothOut(std::clamp((float)((anim::Now() - g_tabAt) / 230), 0.f, 1.f));
         float e = std::min(eb, et);
         if (e < 1) {
             float s = 0.96f + 0.04f * eb;
@@ -1713,6 +1916,8 @@ void Paint() {
     if (!brush) dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), brush.put());
     auto* br = brush.get();
     if (!br) { ui::GpuEnd(g_s); return; }
+    if (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) SampleLyricFrame();
+    else ResetLyricAnimation();
     D2D1_RECT_F p = ShapeRect();
     float alpha = std::clamp(g_a.x, 0.f, 1.f);
     const bool pill = !Notch();
@@ -1830,11 +2035,10 @@ void Paint() {
         if (fading) dc->PopLayer();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
     };
-    if (t < 70 && g_prev != M_OPEN) layer(g_prev, 1 - (float)(t / 70), 1e9);
-    else if (t < 70) layer(g_prev, 1 - (float)(t / 70), 1e9);
+    if (t < 80) layer(g_prev, 1.f - anim::Bezier(std::clamp((float)(t / 80.0), 0.f, 1.f), 0.22f, 1.f, 0.36f, 1.f), 1e9);
     g_hits.clear();
-    float delay = g_mode == M_OPEN ? 0.f : (g_prev == M_OPEN || g_prev == M_PEEK) ? 110.f : 40.f;  // fechando: as asas voltam quando a forma pousa
-    layer(g_mode, anim::EaseOut(std::clamp((float)((t - delay) / 200), 0.f, 1.f)), t);
+    float delay = g_mode == M_OPEN ? 0.f : (g_prev == M_OPEN || g_prev == M_PEEK) ? 90.f : 30.f;  // fechando: as asas voltam quando a forma pousa
+    layer(g_mode, anim::Bezier(std::clamp((float)((t - delay) / 200), 0.f, 1.f), 0.22f, 1.f, 0.36f, 1.f), t);
     auto* line = geometry.outline.get();
     if (line) {  // filete claro por dentro (metade do traço fica dentro do recorte)
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
@@ -1866,7 +2070,7 @@ void Paint() {
                 g_theme == TH_TAHOE ? quick::Theme::Tahoe : quick::Theme::Sequoia;
             const float elapsed = static_cast<float>(anim::Now() - std::max(g_tabAt, g_modeAt));
             const float opacity = (!g_running || anim::reduceMotion) ? 1.f
-                : anim::EaseOut(std::clamp((elapsed - 55.f) / 150.f, 0.f, 1.f));
+                : anim::Bezier(std::clamp((elapsed - 20.f) / 165.f, 0.f, 1.f), 0.22f, 1.f, 0.36f, 1.f);
             quick::Show(g_wnd, offset, surface, theme,
                         g_running ? availW : -1.f, g_running ? availH : -1.f, g_running ? bottom : 0.f,
                         opacity);
@@ -1876,7 +2080,6 @@ void Paint() {
     }
     if (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME)) {
         std::copy(std::begin(g_bars), std::end(g_bars), std::begin(g_paintedBars));
-        g_paintedLyric = CurrentLyric(g_mode == M_OPEN);
         g_lastMediaPaint = anim::Now();
     }
 }
@@ -1886,19 +2089,19 @@ void Frame() {
     float dt = (float)std::clamp(now - g_frameAt, 1.0, 50.0);
     g_frameAt = now;
     // abrindo: a mola do Atoll com um pulinho; fechando: sem quicar; troca de atividade fechada: firme
-    float resp = 0.34f, damp = 0.88f;
-    if (g_springKind == 1) { resp = 0.42f; damp = 0.78f; }
-    else if (g_springKind == 2) { resp = 0.45f; damp = 1.0f; }
-    else if (g_springKind == 3) { resp = 0.28f; damp = 1.0f; }
-    if (g_theme == TH_LEOPARD) { resp = g_springKind == 1 ? 0.36f : 0.32f; damp = 1.0f; }
-    if (anim::reduceMotion) { resp = 0.2f; damp = 1; }
+    float resp = 0.28f, damp = 0.90f;
+    if (g_springKind == 1) { resp = 0.34f; damp = 0.85f; }
+    else if (g_springKind == 2) { resp = 0.28f; damp = 0.96f; }
+    else if (g_springKind == 3) { resp = 0.23f; damp = 0.94f; }
+    if (g_theme == TH_LEOPARD) { resp = g_springKind == 1 ? 0.30f : 0.25f; damp = 1.0f; }
+    if (anim::reduceMotion) { resp = 0.18f; damp = 1; }
     bool moving = false;
     moving |= g_w.Step(dt, resp, damp, 0.05f);
     moving |= g_h.Step(dt, resp, damp, 0.05f);
     moving |= g_rt.Step(dt, resp, damp, 0.05f);
     moving |= g_rb.Step(dt, resp, damp, 0.05f);
-    moving |= g_a.Step(dt, 0.25f, 1.0f, 0.004f);
-    moving |= now - g_modeAt < 320 || now - g_tabAt < 230;
+    moving |= g_a.Step(dt, 0.17f, 1.0f, 0.004f);
+    moving |= now - g_modeAt < 300 || now - g_tabAt < 250;
     if (g_m.has && (g_mode == M_MEDIA || (g_mode == M_OPEN && g_tab == TAB_HOME))) StepBars();
     if (!moving) {
         g_running = false;
@@ -1906,6 +2109,7 @@ void Frame() {
     }
     Paint();
     if (!moving) {
+        if (g_mode != M_OPEN || g_tab != TAB_QUICK) quick::Hide();
         if (g_mode == M_HIDDEN) {
             ShowWindow(g_wnd, SW_HIDE);
             g_shown = false;
@@ -1929,9 +2133,15 @@ void Activate(const std::wstring& aumid) {  // traz o app que está tocando
     if (!aumid.empty()) shell::ActivateMediaSource(aumid);
 }
 
-void Close() { g_openOn = false; KillTimer(g_wnd, TM_LEAVE); Update(); }
+void Close() {
+    g_openOn = false;
+    g_lyricCreditsOpen = false;
+    KillTimer(g_wnd, TM_LEAVE);
+    Update();
+}
 void SetTab(int t) {
     if (t == g_tab) return;
+    g_lyricCreditsOpen = false;
     if (g_mode == M_OPEN && (t == TAB_QUICK || g_tab == TAB_QUICK)) g_springKind = 3;
     g_tabDir = t > g_tab ? 1 : -1;
     g_tab = (Tab)t;
@@ -1943,8 +2153,14 @@ void SetTab(int t) {
 void ClickHit(const Hit& h, D2D1_POINT_2F p) {
     switch (h.id) {
     case H_TAB: SetTab(h.arg); break;
+    case H_HEADER_ACTION: quick::InvokeHeaderAction(static_cast<quick::Action>(h.arg)); break;
     case H_GEAR: Close(); shell::OpenSettings(L"central"); break;
-    case H_PLAY: g_m.playing = !g_m.playing; MediaCmd(1); break;  // já mostra o novo estado; o evento confirma
+    case H_PLAY:
+        g_m.pos = PlaybackPosition();
+        g_m.at = anim::Now();
+        g_m.playing = !g_m.playing;
+        MediaCmd(1);
+        break;
     case H_NEXT: MediaCmd(2); break;
     case H_PREV: MediaCmd(3); break;
     case H_SHUF: if (g_m.canShuffle) { g_m.shuffle = !g_m.shuffle; MediaCmd(4, g_m.shuffle); } break;
@@ -1957,9 +2173,21 @@ void ClickHit(const Hit& h, D2D1_POINT_2F p) {
     case H_SEEK: {
         float f = std::clamp((p.x - h.r.left) / (h.r.right - h.r.left), 0.f, 1.f);
         g_m.pos = f * g_m.len; g_m.at = anim::Now();
+        ResetLyricAnimation();
         MediaCmd(5, g_m.pos);
         break;
     }
+    case H_LYRIC_CREDITS:
+        g_lyricCreditsOpen = !g_lyricCreditsOpen;
+        Update();
+        break;
+    case H_LYRIC_CREDIT:
+        if (g_m.lyricSheet && g_m.lyricSheet->credit) {
+            const auto& credit = *g_m.lyricSheet->credit;
+            const auto& url = h.arg == 0 ? credit.sourceUrl : credit.submitterUrl;
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        break;
     case H_ART: Close(); Activate(g_m.aumid); break;
     case H_PRESET: TimerStart(h.arg); break;
     case H_TPAUSE:
@@ -1994,6 +2222,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_IL_FRAME: ui::FrameAck(h, WM_IL_FRAME); if (g_running) Frame(); return 0;
     case WM_IL_MEDIA: {
         bool was = g_m.playing;
+        double previousPosition = PlaybackPosition();
         bool lyricsChanged;
         {
             std::lock_guard<std::mutex> k(g_mmx);
@@ -2006,8 +2235,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (lyricsChanged) {
             g_lyricsScroll = 0;
+            g_lyricCreditsOpen = false;
             UpdateLyricWidth();
         }
+        if (lyricsChanged || std::abs(PlaybackPosition() - previousPosition) > 0.15)
+            ResetLyricAnimation();
         if (was && !g_m.playing && g_m.has) { g_pauseHold = true; SetTimer(h, TM_PAUSE, 5000, nullptr); }
         if (g_m.playing) { g_pauseHold = false; KillTimer(h, TM_PAUSE); }
         if (!g_m.has) g_pauseHold = false;
@@ -2103,9 +2335,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case TM_EQ: {
             if (g_running || !g_eqTimer) break;
             bool changed = StepBars();
-            bool expanded = g_mode == M_OPEN;
+            bool expanded = g_mode == M_OPEN && g_tab == TAB_HOME;
             bool seekBarMoved = expanded && g_m.playing && g_m.len > 1 && anim::Now() - g_lastMediaPaint >= 150;
-            if (changed || seekBarMoved || CurrentLyric(expanded) != g_paintedLyric) Paint();
+            if (changed || seekBarMoved || LyricNeedsPaint(expanded)) Paint();
             if (!g_m.playing) UpdateTimers();
             break;
         }
@@ -2230,7 +2462,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_mode == M_HIDDEN) return 0;
         TouchNotch();
         const Hit* ht = g_mode == M_OPEN ? HitAt(Pt(l)) : nullptr;
-        if (ht && ht->id == H_SHELF && ht->arg < (int)g_shelf.size()) {  // tira da Estante (o arquivo fica onde está)
+        if (ht && (ht->id == H_HEADER_ACTION || ht->id == H_TAB || ht->id == H_GEAR)) {
+            quick::CustomizeButtons();
+        } else if (ht && ht->id == H_SHELF && ht->arg < (int)g_shelf.size()) {  // tira da Estante (o arquivo fica onde está)
             g_shelf.erase(g_shelf.begin() + ht->arg); ShelfSave();
             if (!g_running) Paint();
         } else if (g_mode == M_OPEN) Close();
@@ -2337,11 +2571,13 @@ void ilha::Reload() {
         if (lyricsChanged && !lyricsEnabled) {
             g_md.lyricSheet.reset();
             g_m.lyricSheet.reset();
+            g_lyricCreditsOpen = false;
+            ResetLyricAnimation();
             g_lyricsScroll = 0;
             g_lyricWidth = 0;
             g_lyricsTrack.reset();
             ++g_lyricsRevision;
-            g_lyricsWake.notify_one();
+            g_lyricsWake.notify_all();
         }
     }
     if (lyricsChanged && lyricsEnabled) MediaWake(false);
@@ -2416,6 +2652,7 @@ void ilha::ResizeQuickControls() {
     if (g_wnd && g_mode == M_OPEN && g_tab == TAB_QUICK) {
         g_springKind = 3;
         Update();
+        if (!g_running) StartFrames();
     }
 }
 void ilha::QuickDeactivated() {
@@ -2423,6 +2660,9 @@ void ilha::QuickDeactivated() {
         SetTimer(g_wnd, TM_LEAVE, 250, nullptr);
 }
 void ilha::OpenQuickTimer() { SetTab(TAB_TIMER); }
+void ilha::OpenQuickHome() { SetTab(TAB_HOME); }
+void ilha::OpenQuickClipboard() { SetTab(TAB_CLIP); }
+void ilha::OpenQuickSystem() { SetTab(TAB_STATS); }
 void ilha::OpenQuickShelf() { SetTab(TAB_SHELF); }
 bool ilha::MediaAvailable() { return g_m.has; }
 bool ilha::MediaPlaying() { return g_m.playing; }

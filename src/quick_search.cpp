@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -339,27 +340,27 @@ bool TryParseSiteBang(const std::wstring& trimmed, const SiteShortcut*& siteOut,
 }
 
 bool LooksLikeUrl(const std::wstring& trimmed, std::wstring& urlOut) {
-    if (trimmed.empty() || trimmed.find(L' ') != std::wstring::npos) return false;
+    if (trimmed.empty() || std::any_of(trimmed.begin(), trimmed.end(), [](wchar_t c) {
+        return std::iswspace(c) || std::iswcntrl(c) || c == L'"' || c == L'\\';
+    })) return false;
     const std::wstring low = Lower(trimmed);
-    if (low.starts_with(L"http://") || low.starts_with(L"https://")) {
-        urlOut = trimmed;
-        return true;
+    const bool explicitScheme = low.starts_with(L"http://") || low.starts_with(L"https://");
+    if (!explicitScheme && low.find(L"://") != low.npos) return false;
+    auto url = explicitScheme ? trimmed : L"https://" + trimmed;
+    URL_COMPONENTS parts{ sizeof(parts) };
+    parts.dwHostNameLength = parts.dwUserNameLength = parts.dwPasswordLength = -1;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || !parts.dwHostNameLength ||
+        parts.dwUserNameLength || parts.dwPasswordLength) return false;
+    if (!explicitScheme) {
+        const std::wstring_view host(parts.lpszHostName, parts.dwHostNameLength);
+        const auto dot = host.rfind(L'.');
+        if (dot == host.npos || dot == 0 || host.size() - dot < 3 ||
+            !std::all_of(host.begin(), host.end(), [](wchar_t c) {
+                return std::iswalnum(c) || c == L'.' || c == L'-';
+            })) return false;
     }
-    const auto dot = trimmed.find(L'.');
-    if (dot != std::wstring::npos && dot > 0 && dot + 2 < trimmed.size()) {
-        const auto slash = trimmed.find(L'/', dot);
-        const auto tldLen = (slash == std::wstring::npos ? trimmed.size() : slash) - dot - 1;
-        bool validHost = true;
-        for (size_t i = 0; i < (slash == std::wstring::npos ? trimmed.size() : slash); ++i) {
-            const wchar_t c = trimmed[i];
-            if (!(std::iswalnum(c) || c == L'.' || c == L'-' || c == L':')) { validHost = false; break; }
-        }
-        if (validHost && tldLen >= 2 && tldLen <= 12) {
-            urlOut = L"https://" + trimmed;
-            return true;
-        }
-    }
-    return false;
+    urlOut = std::move(url);
+    return true;
 }
 
 // Simple recursive-descent math expression evaluator (+ - * / % parentheses).
@@ -427,15 +428,17 @@ struct MathParser {
 
 std::wstring FormatNumber(double v) {
     if (!std::isfinite(v)) return {};
-    if (std::fabs(v - std::llround(v)) < 1e-9 && std::fabs(v) < 1e15)
-        return std::to_wstring(static_cast<long long>(std::llround(v)));
+    if (std::fabs(v) < 1e15) {
+        const auto rounded = std::llround(v);
+        if (std::fabs(v - rounded) < 1e-9) return std::to_wstring(rounded);
+    }
     wchar_t buf[64]{};
     swprintf_s(buf, L"%.6g", v);
     return buf;
 }
 
 bool TryEvaluateMath(const std::wstring& trimmed, std::wstring& resultOut) {
-    if (trimmed.size() < 3) return false;
+    if (trimmed.size() < 3 || trimmed.size() > 512) return false;
     bool hasOp = false;
     for (wchar_t c : trimmed) {
         if (c == L'+' || c == L'-' || c == L'*' || c == L'/' || c == L'%' || c == L'(' || c == L')') hasOp = true;
@@ -585,8 +588,6 @@ constexpr BuiltinAction kActions[] = {
     { L"Bluetooth Controls",   L"Quick Controls",   L"notch:bluetooth",      L"bluetooth pair headphones",            0xE702 },
     { L"Sound & Audio Output", L"Quick Controls",   L"notch:sound",          L"sound audio volume speaker mute",      0xE767 },
     { L"Display Brightness",   L"Quick Controls",   L"notch:display",        L"display brightness screen monitor",    0xE706 },
-    { L"Running Apps",         L"Quick Controls",   L"notch:apps",           L"running apps task kill process",       0xE71D },
-    { L"End Safe Tasks",       L"Batch cleanup",    L"notch:endsafe",        L"end safe kill safe cleanup ram",       0xE7E8 },
     { L"Search Settings & Browser", L"Notch Settings", L"notch:searchsettings", L"search settings browser hotkey shortcut", 0xE713 },
     { L"Notch Theme & Style",  L"Quick Controls",   L"notch:notch",          L"notch pill theme auto hide",           0xE9E9 },
     { L"Timer",                L"Notch",            L"notch:timer",          L"timer countdown alarm",                0xE916 },
@@ -1042,13 +1043,11 @@ std::wstring EncodeUrlComponent(const std::wstring& text) {
                         utf8.data(), needed, nullptr, nullptr);
     static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
     std::wstring out;
-    out.reserve(utf8.size() * 2);
+    out.reserve(utf8.size() * 3);
     for (unsigned char c : utf8) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
             c == '-' || c == '_' || c == '.' || c == '~') {
             out.push_back(static_cast<wchar_t>(c));
-        } else if (c == ' ') {
-            out.push_back(L'+');
         } else {
             out.push_back(L'%');
             out.push_back(kHex[(c >> 4) & 0xF]);
@@ -1393,13 +1392,18 @@ bool ExecuteSearchItem(const SearchItem& item, const std::wstring& browserExe, s
         return true;
     }
     if (item.kind == SearchKind::WebSearch || item.kind == SearchKind::Url) {
+        std::wstring url;
+        if (!LooksLikeUrl(item.target, url)) {
+            errorOut = L"Enter a valid HTTP or HTTPS link.";
+            return false;
+        }
         if (!browserExe.empty()) {
             const DWORD attrs = GetFileAttributesW(browserExe.c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES) {
                 errorOut = L"Selected browser app was not found: " + browserExe;
                 return false;
             }
-            const std::wstring param = L"\"" + item.target + L"\"";
+            const std::wstring param = L"\"" + url + L"\"";
             const INT_PTR rc = reinterpret_cast<INT_PTR>(ShellExecuteW(
                 nullptr, L"open", browserExe.c_str(), param.c_str(), nullptr, SW_SHOWNORMAL));
             if (rc <= 32) {
@@ -1409,7 +1413,7 @@ bool ExecuteSearchItem(const SearchItem& item, const std::wstring& browserExe, s
             return true;
         }
         const INT_PTR rc = reinterpret_cast<INT_PTR>(ShellExecuteW(
-            nullptr, L"open", item.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+            nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
         if (rc <= 32) {
             errorOut = L"Windows could not open the web link.";
             return false;

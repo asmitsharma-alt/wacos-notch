@@ -9,7 +9,6 @@
 #include <dwrite.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <tlhelp32.h>
 
 #include "../comum/vidro.h"
 #include "setup_resources.h"
@@ -21,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr wchar_t kAppName[] = L"WacOS Notch";
-constexpr wchar_t kAppVersion[] = L"1.2.4";
+constexpr wchar_t kAppVersion[] = L"1.2.5";
 constexpr wchar_t kPublisher[] = L"WacOS Notch contributors";
 constexpr wchar_t kClassName[] = L"WacOSNotchSetupWindow";
 constexpr wchar_t kExeName[] = L"WacOSNotch.exe";
@@ -97,7 +97,7 @@ struct UiState {
     Page returnPage = Page::Ready;
     ActionKind activeAction = ActionKind::None;
     bool customizeOpen = false;
-    bool highContrast = false;
+    bool reduceMotion = false;
 
     float heightDip = kBaseHeight;
     float targetHeightDip = kBaseHeight;
@@ -134,6 +134,7 @@ struct UiState {
     IDWriteTextFormat* tfSub = nullptr;
     IDWriteTextFormat* tfBtn = nullptr;
     IDWriteTextFormat* tfSmall = nullptr;
+    IDWriteTextFormat* tfPath = nullptr;
     IDWriteTextFormat* tfMono = nullptr;
     IDWriteTextFormat* tfIcon = nullptr;
     std::wstring fontFamily = L"Segoe UI";
@@ -179,8 +180,18 @@ bool WriteRegString(HKEY root, const std::wstring& subkey, const wchar_t* valueN
     return RegSetKeyValueW(root, subkey.c_str(), valueName, REG_SZ, value.c_str(), bytes) == ERROR_SUCCESS;
 }
 
-void WriteRegDword(HKEY root, const std::wstring& subkey, const wchar_t* valueName, DWORD value) {
-    RegSetKeyValueW(root, subkey.c_str(), valueName, REG_DWORD, &value, sizeof(value));
+bool WriteRegDword(HKEY root, const std::wstring& subkey, const wchar_t* valueName, DWORD value) {
+    return RegSetKeyValueW(root, subkey.c_str(), valueName, REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+}
+
+bool RemovedRegistryValue(LSTATUS result) {
+    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
+}
+
+fs::path CurrentExecutable() {
+    wchar_t path[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    return length && length < std::size(path) ? fs::path(std::wstring_view(path, length)) : fs::path{};
 }
 
 std::wstring LoadLicenseResource() {
@@ -203,29 +214,27 @@ void DetectExistingInstall() {
 
     std::wstring regLoc = ReadRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"InstallLocation");
     if (!regLoc.empty()) {
-        fs::path cand = fs::path(regLoc) / kExeName;
-        std::error_code ec;
-        if (fs::exists(cand, ec)) {
-            g_ui.existingInstalled = true;
-            g_ui.existingDir = fs::path(regLoc);
-            g_opts.installDir = g_ui.existingDir;
-            return;
-        }
+        g_ui.existingInstalled = true;
+        g_ui.existingDir = fs::path(regLoc);
+        g_opts.installDir = g_ui.existingDir;
+        return;
     }
 
     std::error_code ec;
-    if (fs::exists(g_opts.installDir / kExeName, ec)) {
+    if (fs::is_regular_file(g_opts.installDir / kExeName, ec) &&
+        fs::is_regular_file(g_opts.installDir / kSetupCopyName, ec)) {
         g_ui.existingInstalled = true;
         g_ui.existingDir = g_opts.installDir;
     }
 }
 
-void InitPathsAndArgs(const wchar_t* cmdLine) {
+bool InitPathsAndArgs(std::wstring& error) {
     g_opts.testRoot = EnvVar(L"WACOS_SETUP_TEST_ROOT");
     int argc = 0;
-    LPWSTR* argv = cmdLine && *cmdLine ? CommandLineToArgvW(cmdLine, &argc) : nullptr;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) { error = L"Could not read setup arguments."; return false; }
     std::wstring cliDir;
-    for (int i = 0; i < argc; ++i) {
+    for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         if (_wcsicmp(a.c_str(), L"/VERYSILENT") == 0 || _wcsicmp(a.c_str(), L"/SILENT") == 0 ||
             _wcsicmp(a.c_str(), L"--silent") == 0) {
@@ -240,7 +249,7 @@ void InitPathsAndArgs(const wchar_t* cmdLine) {
             g_opts.deleteUserData = true;
         }
     }
-    if (argv) LocalFree(argv);
+    LocalFree(argv);
 
     if (!g_opts.testRoot.empty()) {
         fs::path root(g_opts.testRoot);
@@ -252,6 +261,10 @@ void InitPathsAndArgs(const wchar_t* cmdLine) {
     } else {
         fs::path localApp(KnownPath(FOLDERID_LocalAppData));
         fs::path programsMenu(KnownPath(FOLDERID_Programs));
+        if (localApp.empty() || programsMenu.empty()) {
+            error = L"Could not locate the Windows folders for this user.";
+            return false;
+        }
         g_opts.installDir = cliDir.empty() ? (localApp / L"Programs" / L"WacOS Notch") : fs::path(cliDir);
         g_opts.settingsDir = localApp / L"StandaloneWacOSNotch";
         g_opts.startMenuLnk = programsMenu / L"WacOS Notch.lnk";
@@ -260,59 +273,67 @@ void InitPathsAndArgs(const wchar_t* cmdLine) {
     }
 
     DetectExistingInstall();
-    if (!cliDir.empty()) g_opts.installDir = fs::path(cliDir);
+    std::error_code ec;
+    const fs::path requested = fs::absolute(cliDir.empty() ? g_opts.installDir : fs::path(cliDir), ec).lexically_normal();
+    if (ec || requested.empty() || requested == requested.root_path()) {
+        error = L"Choose a valid installation folder.";
+        return false;
+    }
+    if (g_ui.existingInstalled && !cliDir.empty() &&
+        !fs::equivalent(g_ui.existingDir, requested, ec)) {
+        error = L"Use the existing installation folder, or uninstall before changing it.";
+        return false;
+    }
+    g_opts.installDir = requested;
+    if (g_ui.existingInstalled) {
+        g_opts.startWithWindows = !ReadRegString(HKEY_CURRENT_USER, g_opts.runRegKey, kRunValue).empty();
+        g_opts.createShortcut = fs::is_regular_file(g_opts.startMenuLnk, ec);
+    }
+    return true;
 }
 
 void PostStep(float p, const wchar_t* status) {
     if (g_opts.silent || !g_ui.hwnd) return;
     wchar_t* copy = status ? _wcsdup(status) : nullptr;
-    PostMessageW(g_ui.hwnd, kProgressMsg, static_cast<WPARAM>(std::lround(std::clamp(p, 0.f, 1.f) * 1000.f)),
-                 reinterpret_cast<LPARAM>(copy));
+    if (!PostMessageW(g_ui.hwnd, kProgressMsg, static_cast<WPARAM>(std::lround(std::clamp(p, 0.f, 1.f) * 1000.f)),
+                      reinterpret_cast<LPARAM>(copy))) free(copy);
 }
 
 bool StopRunningInstanceInDir(const fs::path& dir) {
     if (!g_opts.testRoot.empty()) return true;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W pe{ sizeof(pe) };
-    std::vector<DWORD> pids;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, kExeName) == 0 && pe.th32ProcessID != GetCurrentProcessId())
-                pids.push_back(pe.th32ProcessID);
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
+    HWND host = FindWindowW(L"StandaloneWacOSNotchHost", nullptr);
+    if (!host) return true;
 
-    for (DWORD pid : pids) {
-        if (HWND host = FindWindowW(L"StandaloneWacOSNotchHost", nullptr)) {
-            DWORD wpid = 0;
-            GetWindowThreadProcessId(host, &wpid);
-            if (wpid == pid) PostMessageW(host, WM_CLOSE, 0, 0);
-        }
-    }
-    if (!pids.empty()) Sleep(250);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(host, &pid);
+    const std::unique_ptr<void, decltype(&CloseHandle)> process(
+        OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+    if (!process) return true; // File replacement/removal reports a lock if the process is still running.
 
-    for (DWORD pid : pids) {
-        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!h) continue;
-        wchar_t path[1024]{};
-        DWORD len = static_cast<DWORD>(std::size(path));
-        bool match = dir.empty();
-        if (!match && QueryFullProcessImageNameW(h, 0, path, &len)) {
-            std::wstring pStr(path, len);
-            std::wstring dStr = dir.wstring();
-            match = _wcsnicmp(pStr.c_str(), dStr.c_str(), dStr.size()) == 0 ||
-                pStr.find(L"WacOS Notch") != std::wstring::npos;
-        }
-        if (match && WaitForSingleObject(h, 400) != WAIT_OBJECT_0) {
-            TerminateProcess(h, 0);
-            WaitForSingleObject(h, 1500);
-        }
-        CloseHandle(h);
-    }
-    Sleep(120);
-    return true;
+    wchar_t path[32768]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    std::error_code ec;
+    if (!QueryFullProcessImageNameW(process.get(), 0, path, &size) ||
+        !fs::equivalent(fs::path(std::wstring_view(path, size)), dir / kExeName, ec)) return true;
+
+    PostMessageW(host, WM_CLOSE, 0, 0);
+    return WaitForSingleObject(process.get(), 4000) == WAIT_OBJECT_0;
+}
+
+bool ReplaceFile(const fs::path& staged, const fs::path& destination) {
+    if (MoveFileExW(staged.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    std::error_code ec;
+    fs::remove(staged, ec);
+    return false;
+}
+
+fs::path StagePath(const fs::path& directory) {
+    GUID id{};
+    wchar_t name[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name))))
+        return {};
+    return directory / (std::wstring(L".notch-") + name + L".tmp");
 }
 
 bool ExtractEmbeddedPayload(const fs::path& targetDir, std::wstring& errOut) {
@@ -325,14 +346,14 @@ bool ExtractEmbeddedPayload(const fs::path& targetDir, std::wstring& errOut) {
 
     const uint8_t* end = ptr + totalSize;
     auto readVal = [&](auto& out) -> bool {
-        if (ptr + sizeof(out) > end) return false;
+        if (static_cast<size_t>(end - ptr) < sizeof(out)) return false;
         std::memcpy(&out, ptr, sizeof(out));
         ptr += sizeof(out);
         return true;
     };
 
     uint32_t magic = 0, count = 0;
-    if (!readVal(magic) || magic != 0x50544E57u || !readVal(count) || count == 0 || count > 32) {
+    if (!readVal(magic) || magic != 0x50544E57u || !readVal(count) || count != 2) {
         errOut = L"Unsupported payload archive format.";
         return false;
     }
@@ -352,11 +373,15 @@ bool ExtractEmbeddedPayload(const fs::path& targetDir, std::wstring& errOut) {
     }
 
     bool ok = true;
+    bool sawApp = false, sawLicense = false;
+    constexpr uint64_t MaxEntryBytes = 64 * 1024 * 1024;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t nameLen = 0;
         uint64_t rawSize = 0, compSize = 0;
         if (!readVal(nameLen) || !readVal(rawSize) || !readVal(compSize) ||
-            nameLen == 0 || nameLen > 512 || ptr + nameLen + compSize > end) {
+            nameLen == 0 || nameLen > static_cast<uint64_t>(end - ptr) ||
+            compSize == 0 || compSize > static_cast<uint64_t>(end - ptr) - nameLen ||
+            rawSize == 0 || rawSize > MaxEntryBytes) {
             errOut = L"Payload entry header is invalid.";
             ok = false;
             break;
@@ -366,11 +391,15 @@ bool ExtractEmbeddedPayload(const fs::path& targetDir, std::wstring& errOut) {
         const uint8_t* compData = ptr;
         ptr += compSize;
 
-        int wLen = MultiByteToWideChar(CP_UTF8, 0, nameUtf8.data(), static_cast<int>(nameUtf8.size()), nullptr, 0);
-        std::wstring fileName(static_cast<size_t>(wLen), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, nameUtf8.data(), static_cast<int>(nameUtf8.size()), fileName.data(), wLen);
-        if (fileName.find(L"..") != std::wstring::npos || fileName.find(L':') != std::wstring::npos) {
-            errOut = L"Unsafe payload filename.";
+        std::wstring fileName;
+        if (nameUtf8 == "WacOSNotch.exe" && !sawApp) {
+            sawApp = true;
+            fileName = kExeName;
+        } else if (nameUtf8 == "LICENSE" && !sawLicense) {
+            sawLicense = true;
+            fileName = L"LICENSE";
+        } else {
+            errOut = L"Unexpected file in the installer payload.";
             ok = false;
             break;
         }
@@ -386,13 +415,16 @@ bool ExtractEmbeddedPayload(const fs::path& targetDir, std::wstring& errOut) {
         }
 
         const fs::path dest = targetDir / fileName;
-        std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-        if (!out || (!raw.empty() && !out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size())))) {
-            errOut = L"Could not write " + fileName + L" (is the app still running?).";
+        const fs::path staged = StagePath(targetDir);
+        std::ofstream out(staged, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        out.close();
+        if (!out || !ReplaceFile(staged, dest)) {
+            fs::remove(staged, ec);
+            errOut = L"Could not replace " + fileName + L". Close the app and check folder permissions.";
             ok = false;
             break;
         }
-        out.close();
     }
 
     CloseDecompressor(decomp);
@@ -421,93 +453,136 @@ bool CreateShortcutLnk(const fs::path& lnkPath, const fs::path& targetExe, const
 
 bool PerformInstallSync(std::wstring& errOut) {
     PostStep(0.12f, L"Closing running WacOS Notch…");
-    StopRunningInstanceInDir(g_opts.installDir);
+    if (!StopRunningInstanceInDir(g_opts.installDir)) {
+        errOut = L"WacOS Notch is still running. Close it from the system tray and try again.";
+        return false;
+    }
 
     PostStep(0.45f, L"Extracting WacOS Notch files…");
     if (!ExtractEmbeddedPayload(g_opts.installDir, errOut)) return false;
 
     PostStep(0.75f, L"Configuring shortcuts and uninstaller…");
-    wchar_t selfPath[MAX_PATH]{};
-    DWORD selfLen = GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-    fs::path setupCopy = g_opts.installDir / kSetupCopyName;
-    if (selfLen > 0) {
-        std::error_code ec;
-        if (fs::path(selfPath) != setupCopy) {
-            fs::copy_file(selfPath, setupCopy, fs::copy_options::overwrite_existing, ec);
+    const fs::path self = CurrentExecutable();
+    const fs::path setupCopy = g_opts.installDir / kSetupCopyName;
+    std::error_code ec;
+    if (self.empty()) { errOut = L"Could not locate the setup executable."; return false; }
+    if (!fs::equivalent(self, setupCopy, ec)) {
+        const fs::path staged = StagePath(g_opts.installDir);
+        if (staged.empty() || !fs::copy_file(self, staged, ec) || !ReplaceFile(staged, setupCopy)) {
+            fs::remove(staged, ec);
+            errOut = L"Could not save the uninstaller in the installation folder.";
+            return false;
         }
     }
 
     const fs::path exePath = g_opts.installDir / kExeName;
     if (g_opts.createShortcut) {
-        CreateShortcutLnk(g_opts.startMenuLnk, exePath, L"WacOS Notch");
+        if (!CreateShortcutLnk(g_opts.startMenuLnk, exePath, kAppName)) {
+            errOut = L"Could not create the Start menu shortcut.";
+            return false;
+        }
     } else {
-        std::error_code ec;
         fs::remove(g_opts.startMenuLnk, ec);
+        if (ec) { errOut = L"Could not remove the Start menu shortcut."; return false; }
     }
 
-    if (g_opts.startWithWindows) {
-        WriteRegString(HKEY_CURRENT_USER, g_opts.runRegKey, kRunValue, L"\"" + exePath.wstring() + L"\"");
-    } else {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, g_opts.runRegKey.c_str(), kRunValue);
+    const auto user = HKEY_CURRENT_USER;
+    const auto& uninstall = g_opts.uninstallRegKey;
+    const bool startupSaved = g_opts.startWithWindows
+        ? WriteRegString(user, g_opts.runRegKey, kRunValue, L"\"" + exePath.wstring() + L"\"")
+        : RemovedRegistryValue(RegDeleteKeyValueW(user, g_opts.runRegKey.c_str(), kRunValue));
+    const uintmax_t fileSize = fs::file_size(exePath, ec);
+    const DWORD sizeKb = ec ? 0 : static_cast<DWORD>((fileSize + 1023) / 1024);
+    const std::wstring uninstallCommand = L"\"" + setupCopy.wstring() + L"\" --uninstall";
+    if (!startupSaved ||
+        !WriteRegString(user, uninstall, L"DisplayVersion", kAppVersion) ||
+        !WriteRegString(user, uninstall, L"Publisher", kPublisher) ||
+        !WriteRegString(user, uninstall, L"InstallLocation", g_opts.installDir.wstring()) ||
+        !WriteRegString(user, uninstall, L"DisplayIcon", exePath.wstring() + L",0") ||
+        !WriteRegString(user, uninstall, L"UninstallString", uninstallCommand) ||
+        !WriteRegString(user, uninstall, L"QuietUninstallString", uninstallCommand + L" /VERYSILENT") ||
+        !WriteRegDword(user, uninstall, L"NoModify", 1) ||
+        !WriteRegDword(user, uninstall, L"NoRepair", 1) ||
+        !WriteRegDword(user, uninstall, L"EstimatedSize", sizeKb) ||
+        !WriteRegString(user, uninstall, L"DisplayName", kAppName)) {
+        errOut = L"Could not save the Windows startup or uninstall settings.";
+        return false;
     }
-
-    std::error_code ec;
-    const uintmax_t sizeKb = fs::exists(exePath, ec) ? std::max<uintmax_t>(1024, fs::file_size(exePath, ec) / 1024) : 1200;
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"DisplayName", kAppName);
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"DisplayVersion", kAppVersion);
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"Publisher", kPublisher);
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"InstallLocation", g_opts.installDir.wstring());
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"DisplayIcon", exePath.wstring() + L",0");
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"UninstallString",
-                   L"\"" + setupCopy.wstring() + L"\" --uninstall");
-    WriteRegString(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"QuietUninstallString",
-                   L"\"" + setupCopy.wstring() + L"\" --uninstall /VERYSILENT");
-    WriteRegDword(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"NoModify", 1);
-    WriteRegDword(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"NoRepair", 1);
-    WriteRegDword(HKEY_CURRENT_USER, g_opts.uninstallRegKey, L"EstimatedSize", static_cast<DWORD>(sizeKb));
 
     PostStep(1.0f, L"Installation complete.");
     return true;
 }
 
 bool PerformUninstallSync(std::wstring& errOut) {
-    PostStep(0.18f, L"Stopping WacOS Notch…");
-    StopRunningInstanceInDir(g_opts.installDir);
-
-    PostStep(0.50f, L"Removing shortcuts and registry entries…");
-    std::error_code ec;
-    fs::remove(g_opts.startMenuLnk, ec);
-    RegDeleteKeyValueW(HKEY_CURRENT_USER, g_opts.runRegKey.c_str(), kRunValue);
-    RegDeleteTreeW(HKEY_CURRENT_USER, g_opts.uninstallRegKey.c_str());
-
-    PostStep(0.80f, L"Removing installed files…");
-    fs::remove(g_opts.installDir / kExeName, ec);
-    fs::remove(g_opts.installDir / L"LICENSE", ec);
-    if (g_opts.deleteUserData && !g_opts.settingsDir.empty()) {
-        fs::remove_all(g_opts.settingsDir, ec);
+    if (!g_ui.existingInstalled) {
+        errOut = L"No WacOS Notch installation was found in this folder.";
+        return false;
     }
 
-    wchar_t selfPath[MAX_PATH]{};
-    DWORD selfLen = GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-    fs::path setupCopy = g_opts.installDir / kSetupCopyName;
-    if (selfLen > 0 && _wcsicmp(fs::path(selfPath).wstring().c_str(), setupCopy.wstring().c_str()) == 0) {
+    PostStep(0.18f, L"Stopping WacOS Notch…");
+    if (!StopRunningInstanceInDir(g_opts.installDir)) {
+        errOut = L"WacOS Notch is still running. Close it from the system tray and try again.";
+        return false;
+    }
+
+    PostStep(0.50f, L"Removing installed files…");
+    std::error_code ec;
+    const fs::path setupCopy = g_opts.installDir / kSetupCopyName;
+    const bool runningFromInstall = fs::equivalent(CurrentExecutable(), setupCopy, ec);
+    for (const auto* name : { kExeName, L"LICENSE" }) {
+        fs::remove(g_opts.installDir / name, ec);
+        if (ec) { errOut = std::wstring(L"Could not remove ") + name + L"."; return false; }
+    }
+    if (g_opts.deleteUserData) {
+        fs::remove_all(g_opts.settingsDir, ec);
+        if (ec) { errOut = L"Could not remove the saved settings."; return false; }
+    }
+
+    PostStep(0.80f, L"Removing shortcuts and registry entries…");
+    fs::remove(g_opts.startMenuLnk, ec);
+    if (ec || !RemovedRegistryValue(RegDeleteKeyValueW(HKEY_CURRENT_USER, g_opts.runRegKey.c_str(), kRunValue)) ||
+        !RemovedRegistryValue(RegDeleteTreeW(HKEY_CURRENT_USER, g_opts.uninstallRegKey.c_str()))) {
+        errOut = L"Could not remove the Windows shortcut or registry entries.";
+        return false;
+    }
+
+    if (runningFromInstall) {
         g_opts.selfDeleteSetup = true;
     } else {
         fs::remove(setupCopy, ec);
-        fs::remove(g_opts.installDir, ec);
+        if (ec) { errOut = L"Could not remove the uninstaller."; return false; }
+        if (fs::is_empty(g_opts.installDir, ec)) {
+            fs::remove(g_opts.installDir, ec);
+            if (ec) { errOut = L"Could not remove the empty installation folder."; return false; }
+        }
     }
 
-    (void)errOut;
     PostStep(1.0f, L"WacOS Notch removed.");
     return true;
 }
 
 void ScheduleSelfCleanupIfNeeded() {
     if (!g_opts.selfDeleteSetup) return;
-    fs::path setupCopy = g_opts.installDir / kSetupCopyName;
-    std::wstring cmd = L"/c ping -n 2 127.0.0.1 >nul & del /f /q \"" + setupCopy.wstring() +
-        L"\" & rmdir \"" + g_opts.installDir.wstring() + L"\"";
-    ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd.c_str(), nullptr, SW_HIDE);
+    wchar_t systemDir[MAX_PATH]{};
+    const auto size = GetSystemDirectoryW(systemDir, static_cast<UINT>(std::size(systemDir)));
+    if (!size || size >= std::size(systemDir)) return;
+
+    const fs::path app = fs::path(systemDir) / L"WindowsPowerShell\\v1.0\\powershell.exe";
+    // The installation path is supplied as the working directory, outside the command text.
+    std::wstring command = L"powershell.exe -NoProfile -NonInteractive -Command \""
+        L"$folder=[Environment]::CurrentDirectory; "
+        L"Set-Location -LiteralPath ([IO.Path]::GetTempPath()); "
+        L"[Environment]::CurrentDirectory=[IO.Path]::GetTempPath(); "
+        L"Wait-Process -Id " + std::to_wstring(GetCurrentProcessId()) + L" -ErrorAction SilentlyContinue; "
+        L"[IO.File]::Delete([IO.Path]::Combine($folder,'WacOSNotch-Setup.exe')); "
+        L"try { [IO.Directory]::Delete($folder) } catch [IO.IOException] {}\"";
+    STARTUPINFOW startup{ sizeof(startup) };
+    PROCESS_INFORMATION child{};
+    if (CreateProcessW(app.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, g_opts.installDir.c_str(), &startup, &child)) {
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
 }
 
 void LaunchInstalledApp() {
@@ -527,6 +602,8 @@ bool HasFontFamily(IDWriteFactory* dw, const wchar_t* name) {
 }
 
 void EnsureFonts() {
+    if (g_ui.tfTitle && g_ui.tfSub && g_ui.tfBtn && g_ui.tfSmall && g_ui.tfPath && g_ui.tfMono && g_ui.tfIcon)
+        return;
     if (!g_ui.dw) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_ui.dw));
     if (!g_ui.dw) return;
     for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) {
@@ -537,7 +614,7 @@ void EnsureFonts() {
     auto mk = [&](IDWriteTextFormat*& dst, const wchar_t* fam, float size, DWRITE_FONT_WEIGHT wt,
                   DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                  bool wrap = false, bool ellipsis = false) {
+                  bool wrap = false, bool ellipsis = false, bool keepPathEnd = false) {
         if (dst) return;
         g_ui.dw->CreateTextFormat(fam, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &dst);
         if (dst) {
@@ -547,7 +624,8 @@ void EnsureFonts() {
             if (ellipsis) {
                 IDWriteInlineObject* sign = nullptr;
                 if (SUCCEEDED(g_ui.dw->CreateEllipsisTrimmingSign(dst, &sign)) && sign) {
-                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        keepPathEnd ? static_cast<UINT32>(L'\\') : 0u, keepPathEnd ? 2u : 0u };
                     dst->SetTrimming(&trim, sign);
                     sign->Release();
                 }
@@ -558,6 +636,8 @@ void EnsureFonts() {
     mk(g_ui.tfSub, g_ui.fontFamily.c_str(), 12.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
     mk(g_ui.tfBtn, g_ui.fontFamily.c_str(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
     mk(g_ui.tfSmall, g_ui.fontFamily.c_str(), 11.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true);
+    mk(g_ui.tfPath, g_ui.fontFamily.c_str(), 11.f, DWRITE_FONT_WEIGHT_NORMAL,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, true, true);
     mk(g_ui.tfMono, L"Consolas", 8.8f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
     mk(g_ui.tfIcon, g_ui.iconFamily.c_str(), 13.f, DWRITE_FONT_WEIGHT_NORMAL);
 }
@@ -565,8 +645,8 @@ void EnsureFonts() {
 void ReleaseSurface() {
     if (g_ui.br) { g_ui.br->Release(); g_ui.br = nullptr; }
     if (g_ui.rt) { g_ui.rt->Release(); g_ui.rt = nullptr; }
-    if (g_ui.dib) { DeleteObject(g_ui.dib); g_ui.dib = nullptr; }
     if (g_ui.memDc) { DeleteDC(g_ui.memDc); g_ui.memDc = nullptr; }
+    if (g_ui.dib) { DeleteObject(g_ui.dib); g_ui.dib = nullptr; }
     g_ui.dibW = g_ui.dibH = 0;
 }
 
@@ -586,7 +666,7 @@ float DesiredHeightForState() {
 
 void SyncWindowSize(bool immediate = false) {
     g_ui.targetHeightDip = DesiredHeightForState();
-    if (immediate) g_ui.heightDip = g_ui.targetHeightDip;
+    if (immediate || g_ui.reduceMotion) g_ui.heightDip = g_ui.targetHeightDip;
     if (!g_ui.hwnd) return;
     RECT wr{};
     GetWindowRect(g_ui.hwnd, &wr);
@@ -595,6 +675,17 @@ void SyncWindowSize(bool immediate = false) {
     if (wr.right - wr.left != newW || wr.bottom - wr.top != newH) {
         SetWindowPos(g_ui.hwnd, nullptr, wr.left, wr.top, newW, newH,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void SyncMotion() {
+    KillTimer(g_ui.hwnd, kAnimTimer);
+    if (g_ui.reduceMotion) {
+        g_ui.visualProgress = g_ui.progress;
+        SyncWindowSize(true);
+    } else if (g_ui.heightDip != g_ui.targetHeightDip || g_ui.page == Page::Progress) {
+        g_ui.lastTick = GetTickCount64();
+        SetTimer(g_ui.hwnd, kAnimTimer, 16, nullptr);
     }
 }
 
@@ -766,10 +857,11 @@ void DrawNotchHero(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, float cx, fl
 
     // Hero label inside the Dynamic Island pill
     const wchar_t* heroLabel = L"Dynamic Island";
-    if (g_ui.page == Page::Installed) heroLabel = L"Installed · v1.2.4";
+    if (g_ui.page == Page::Installed) heroLabel = L"Installed";
     else if (g_ui.page == Page::ConfirmUninstall) heroLabel = L"Uninstall WacOS Notch";
     else if (g_ui.page == Page::Progress) heroLabel = g_ui.activeAction == ActionKind::Uninstall ? L"Removing…" : L"Installing…";
-    else if (g_ui.page == Page::Done) heroLabel = g_ui.activeAction == ActionKind::Uninstall ? L"Removed" : L"Ready to launch";
+    else if (g_ui.page == Page::Done) heroLabel = !g_ui.finishedSuccess ? L"Review and retry"
+        : g_ui.activeAction == ActionKind::Uninstall ? L"Removed" : L"Ready to launch";
     else if (g_ui.page == Page::License) heroLabel = L"MIT License";
 
     if (g_ui.tfSmall) {
@@ -808,14 +900,18 @@ void Paint() {
     if (!g_ui.d2d) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_ui.d2d);
     if (!g_ui.memDc) g_ui.memDc = CreateCompatibleDC(nullptr);
     if (wPx != g_ui.dibW || hPx != g_ui.dibH || !g_ui.dib) {
-        if (g_ui.dib) DeleteObject(g_ui.dib);
         BITMAPINFO bi{};
         bi.bmiHeader = { sizeof(BITMAPINFOHEADER), wPx, -hPx, 1, 32, BI_RGB };
         void* bits = nullptr;
-        g_ui.dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (g_ui.dib) SelectObject(g_ui.memDc, g_ui.dib);
-        g_ui.dibW = wPx;
-        g_ui.dibH = hPx;
+        HBITMAP dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dib && g_ui.memDc && SelectObject(g_ui.memDc, dib)) {
+            if (g_ui.dib) DeleteObject(g_ui.dib);
+            g_ui.dib = dib;
+            g_ui.dibW = wPx;
+            g_ui.dibH = hPx;
+        } else if (dib) {
+            DeleteObject(dib);
+        }
     }
     if (!g_ui.rt && g_ui.d2d) {
         auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -825,14 +921,17 @@ void Paint() {
         if (g_ui.rt) g_ui.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     }
 
-    if (!g_ui.rt || !g_ui.dib) {
+    if (!g_ui.rt || g_ui.dibW != wPx || g_ui.dibH != hPx) {
         EndPaint(g_ui.hwnd, &ps);
         return;
     }
     if (!g_ui.br) g_ui.rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_ui.br);
 
     RECT bindRc{ 0, 0, wPx, hPx };
-    g_ui.rt->BindDC(g_ui.memDc, &bindRc);
+    if (!g_ui.br || FAILED(g_ui.rt->BindDC(g_ui.memDc, &bindRc))) {
+        EndPaint(g_ui.hwnd, &ps);
+        return;
+    }
     g_ui.rt->SetDpi(static_cast<float>(g_ui.dpi), static_cast<float>(g_ui.dpi));
     g_ui.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     g_ui.rt->BeginDraw();
@@ -895,7 +994,7 @@ void Paint() {
     std::wstring sub = L"Dynamic Island, Quick Controls & Instant Search";
     if (g_ui.page == Page::Installed) {
         heading = L"WacOS Notch is installed";
-        sub = L"Update to v1.2.4, customize path, or uninstall";
+        sub = L"Update, change startup options, or uninstall";
     } else if (g_ui.page == Page::ConfirmUninstall) {
         heading = L"Uninstall WacOS Notch?";
         sub = L"Removes app files, Start Menu shortcut, and auto-start entry";
@@ -905,7 +1004,7 @@ void Paint() {
     } else if (g_ui.page == Page::Done) {
         heading = g_ui.finishedSuccess
             ? (g_ui.activeAction == ActionKind::Uninstall ? L"Uninstalled" : L"All set")
-            : L"Something went wrong";
+            : (g_ui.activeAction == ActionKind::Uninstall ? L"Uninstall failed" : L"Installation failed");
         sub = g_ui.finishedSuccess ? g_ui.statusText : g_ui.errorText;
     } else if (g_ui.page == Page::License) {
         heading = L"WacOS Notch License";
@@ -934,17 +1033,19 @@ void Paint() {
         vidro::Borda(rt, infoCard, 12.f, 1.f, true, 0.45f, true, 0.25f);
 
         std::wstring pathStr = g_opts.installDir.wstring();
-        std::wstring meta = g_ui.page == Page::Installed
-            ? L"Current install · App size ~1.2 MB · Settings preserved"
-            : L"User install · No administrator prompt · ~1.2 MB";
+        const wchar_t* meta = g_ui.page == Page::Installed
+            ? L"Current installation · Updates keep your settings"
+            : L"Installs for your Windows account";
+        if (g_ui.tfPath) {
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
+            rt->DrawText(pathStr.c_str(), static_cast<UINT32>(pathStr.size()), g_ui.tfPath,
+                         { infoCard.left + 12.f, infoCard.top + 4.f, infoCard.right - 12.f, infoCard.top + 22.f }, br,
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
         if (g_ui.tfSmall) {
             g_ui.tfSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.88f));
-            rt->DrawText(pathStr.c_str(), static_cast<UINT32>(pathStr.size()), g_ui.tfSmall,
-                         { infoCard.left + 12.f, infoCard.top + 5.f, infoCard.right - 12.f, infoCard.top + 23.f }, br,
-                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.48f));
-            rt->DrawText(meta.c_str(), static_cast<UINT32>(meta.size()), g_ui.tfSmall,
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.68f));
+            rt->DrawText(meta, static_cast<UINT32>(wcslen(meta)), g_ui.tfSmall,
                          { infoCard.left + 12.f, infoCard.top + 22.f, infoCard.right - 12.f, infoCard.bottom - 4.f }, br,
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -976,12 +1077,14 @@ void Paint() {
                              { drawer.left + 12.f, drawer.top + 8.f, drawer.right - 120.f, drawer.top + 26.f }, br,
                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            DrawGlassButton(rt, br, HitBrowse, { drawer.right - 112.f, drawer.top + 10.f, drawer.right - 12.f, drawer.top + 38.f },
-                            L"Browse…", 0xE8B7, 0);
-            if (g_ui.tfSmall) {
+            if (!g_ui.existingInstalled)
+                DrawGlassButton(rt, br, HitBrowse, { drawer.right - 112.f, drawer.top + 10.f, drawer.right - 12.f, drawer.top + 38.f },
+                                L"Browse…", 0xE8B7, 0);
+            if (g_ui.tfPath) {
                 br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
-                rt->DrawText(pathStr.c_str(), static_cast<UINT32>(pathStr.size()), g_ui.tfSmall,
-                             { drawer.left + 12.f, drawer.top + 24.f, drawer.right - 120.f, drawer.top + 42.f }, br,
+                rt->DrawText(pathStr.c_str(), static_cast<UINT32>(pathStr.size()), g_ui.tfPath,
+                             { drawer.left + 12.f, drawer.top + 24.f,
+                               drawer.right - (g_ui.existingInstalled ? 12.f : 120.f), drawer.top + 42.f }, br,
                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
 
@@ -1079,12 +1182,14 @@ void StartOperation(ActionKind kind) {
     if (g_workerBusy.exchange(true)) return;
     g_ui.activeAction = kind;
     g_ui.page = Page::Progress;
+    g_ui.focusId = HitNone;
     g_ui.progress = 0.06f;
     g_ui.visualProgress = 0.06f;
     g_ui.wasUpdate = g_ui.existingInstalled;
     g_ui.statusText = kind == ActionKind::Uninstall ? L"Preparing to uninstall…" : L"Starting installation…";
     g_ui.errorText.clear();
     SyncWindowSize();
+    SyncMotion();
     InvalidateRect(g_ui.hwnd, nullptr, FALSE);
 
     std::thread([kind] {
@@ -1092,14 +1197,14 @@ void StartOperation(ActionKind kind) {
         std::wstring err;
         const bool ok = kind == ActionKind::Uninstall ? PerformUninstallSync(err) : PerformInstallSync(err);
         CoUninitialize();
-        g_ui.finishedSuccess = ok;
-        g_ui.errorText = err;
-        g_workerBusy = false;
-        if (g_ui.hwnd) PostMessageW(g_ui.hwnd, kProgressMsg, ok ? 1001 : 1002, 0);
+        wchar_t* error = ok ? nullptr : _wcsdup(err.c_str());
+        if (!PostMessageW(g_ui.hwnd, kProgressMsg, ok ? 1001 : 1002, reinterpret_cast<LPARAM>(error)))
+            free(error);
     }).detach();
 }
 
 void BrowseFolder() {
+    if (g_ui.existingInstalled) return;
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg)
         return;
@@ -1126,14 +1231,15 @@ void BrowseFolder() {
 }
 
 void TriggerHit(HitId id) {
+    const auto previousPage = g_ui.page;
     switch (id) {
     case HitMin:
         ShowWindow(g_ui.hwnd, SW_MINIMIZE);
         break;
     case HitClose:
     case HitDoneClose:
-        DestroyWindow(g_ui.hwnd);
-        break;
+        SendMessageW(g_ui.hwnd, WM_CLOSE, 0, 0);
+        return;
     case HitPrimary:
         if (g_ui.page == Page::Ready || g_ui.page == Page::Installed) StartOperation(ActionKind::Install);
         break;
@@ -1187,6 +1293,8 @@ void TriggerHit(HitId id) {
     default:
         break;
     }
+    if (g_ui.page != previousPage) g_ui.focusId = HitNone;
+    SyncMotion();
     InvalidateRect(g_ui.hwnd, nullptr, FALSE);
 }
 
@@ -1222,7 +1330,19 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             const COLORREF border = RGB(52, 54, 62);
             DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
         }
-        SetTimer(hwnd, kAnimTimer, 16, nullptr);
+        SendMessageW(hwnd, WM_SETTINGCHANGE, 0, 0);
+        return 0;
+    case WM_SETTINGCHANGE: {
+        BOOL animate = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0)) {
+            g_ui.reduceMotion = !animate;
+            SyncMotion();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (!g_workerBusy) DestroyWindow(hwnd);
         return 0;
     case WM_PAINT:
         Paint();
@@ -1284,11 +1404,11 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             AdvanceFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
             return 0;
         }
-        if (w == VK_SPACE && g_ui.focusId != HitNone) {
+        if (w == VK_SPACE && g_ui.focusId != HitNone && !(l & (1LL << 30))) {
             TriggerHit(g_ui.focusId);
             return 0;
         }
-        if (w == VK_RETURN) {
+        if (w == VK_RETURN && !(l & (1LL << 30))) {
             if (g_ui.focusId != HitNone) TriggerHit(g_ui.focusId);
             else if (g_ui.page == Page::Ready || g_ui.page == Page::Installed) TriggerHit(HitPrimary);
             else if (g_ui.page == Page::ConfirmUninstall) TriggerHit(HitUninstall);
@@ -1321,6 +1441,8 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
 
             if (g_ui.page == Page::Progress) {
                 g_ui.visualProgress += (g_ui.progress - g_ui.visualProgress) * std::min(1.f, dt * 10.f);
+            } else if (g_ui.heightDip == g_ui.targetHeightDip) {
+                KillTimer(hwnd, kAnimTimer);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1329,11 +1451,16 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         wchar_t* msg = reinterpret_cast<wchar_t*>(l);
         if (w <= 1000) {
             g_ui.progress = static_cast<float>(w) / 1000.f;
+            if (g_ui.reduceMotion) g_ui.visualProgress = g_ui.progress;
             if (msg) g_ui.statusText = msg;
         } else {
+            g_workerBusy = false;
+            g_ui.finishedSuccess = w == 1001;
+            if (!g_ui.finishedSuccess) g_ui.errorText = msg ? msg : L"Setup could not complete the operation.";
             g_ui.progress = 1.f;
             g_ui.visualProgress = 1.f;
             g_ui.page = Page::Done;
+            g_ui.focusId = HitNone;
             if (g_ui.finishedSuccess) {
                 if (g_ui.activeAction == ActionKind::Uninstall) {
                     g_ui.statusText = L"WacOS Notch has been removed from this PC.";
@@ -1343,6 +1470,7 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 }
             }
             SyncWindowSize();
+            SyncMotion();
         }
         if (msg) free(msg);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1354,6 +1482,7 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         KillTimer(hwnd, kAnimTimer);
         ReleaseSurface();
         ScheduleSelfCleanupIfNeeded();
+        g_ui.hwnd = nullptr;
         PostQuitMessage(0);
         return 0;
     }
@@ -1362,10 +1491,18 @@ LRESULT CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    InitPathsAndArgs(cmdLine);
+    const std::unique_ptr<void, decltype(&CloseHandle)> single(
+        CreateMutexW(nullptr, FALSE, L"Local\\WacOSNotchSetup"), CloseHandle);
+    if (!single || GetLastError() == ERROR_ALREADY_EXISTS) return 1;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    std::wstring error;
+    if (!InitPathsAndArgs(error)) {
+        if (!g_opts.silent) MessageBoxW(nullptr, error.c_str(), kAppName, MB_OK | MB_ICONERROR);
+        CoUninitialize();
+        return 1;
+    }
 
     if (g_opts.silent) {
         std::wstring err;

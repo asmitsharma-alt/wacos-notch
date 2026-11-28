@@ -1,14 +1,16 @@
 #pragma once
 
 #include <windows.h>
+#include <d2d1.h>
 #include <string>
 #include <vector>
+#include "quick_layout.h"
 
 namespace quick {
 
-inline constexpr int PanelWidth = 348;
-inline constexpr int PanelHeight = 249;
-inline constexpr int SearchWidth = 420;
+inline constexpr int PanelWidth = 372;
+inline constexpr int PanelHeight = 320;
+inline constexpr int SearchWidth = 428;
 
 struct PanelSize { int width = PanelWidth; int height = PanelHeight; };
 
@@ -34,6 +36,13 @@ void SetNotchStyle(int style);
 void ChooseTheme(HWND owner);
 void OpenAutoHide(HWND owner);
 void ToggleLyrics();
+bool SaveButtonLayout(const std::wstring& value);
+const std::vector<Action>& HeaderActions();
+void DrawHeaderIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, Action action, D2D1_RECT_F box,
+                    bool lyricsEnabled);
+bool ActionAvailable(Action action);
+void InvokeHeaderAction(Action action);
+void CustomizeButtons();
 
 enum class Theme { Sequoia, Tahoe, Golden, Leopard };
 

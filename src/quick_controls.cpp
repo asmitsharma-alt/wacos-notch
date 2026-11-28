@@ -1,6 +1,5 @@
 #define NOMINMAX
 #include "quick_controls.h"
-#include "quick_apps.h"
 #include "quick_devices.h"
 #include "quick_search.h"
 #include "shell/shell.h"
@@ -15,14 +14,18 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cwctype>
 #include <functional>
 #include <future>
 #include <malloc.h>
+#include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <thread>
 
 namespace quick {
@@ -32,20 +35,91 @@ using namespace winrt::Windows::Devices::Radios;
 
 constexpr wchar_t ClassName[] = L"WacOSNotchQuickControls";
 constexpr COLORREF Foreground = RGB(255, 255, 255);
-constexpr COLORREF Secondary = RGB(161, 161, 161);
+constexpr COLORREF Secondary = RGB(154, 160, 170);
 constexpr UINT_PTR UpdateTimer = 1;
 constexpr UINT_PTR SearchTimer = 2;
 constexpr UINT TaskDoneMsg = WM_APP + 1;
-enum class Page { Overview, Wifi, Bluetooth, Sound, Display, Notch, Apps, Search, SearchSettings };
-enum class AppFilter { All, Open, Background };
+constexpr UINT AnimFrameMsg = WM_APP + 2;
+constexpr int OverviewWidth = 244;
+constexpr int OverviewHeight = 156;
+constexpr UINT WifiOff = 1000, BluetoothOff = 1001, ChevronRight = 1002;
+enum class Page { Overview, Wifi, Bluetooth, Sound, Display, Notch, Search, SearchSettings, Layout };
 enum Control {
-    Back = 100, WifiTab, BluetoothTab, SoundTab, DisplayTab, NotchTab, AppsTab, SearchTab, Timer, Shelf,
+    Back = 100, WifiTab, BluetoothTab, SoundTab, DisplayTab, NotchTab, SearchTab, Timer, Shelf,
     Prev, Play, Next, Lyrics, RadioToggle, Refresh, Devices, Primary, Settings,
     Password, Remember, Submit, Cancel, Level, Mute, Themes, AutoHide,
-    StyleNotch, StylePill, StyleActivity, FilterAll, FilterOpen, FilterBg, KillSafe,
+    StyleNotch, StylePill, StyleActivity,
     SearchSettingsBtn, SearchBox, SearchBrowserBtn, HotkeyPreset1, HotkeyPreset2, HotkeyCapture,
-    BrowseBrowser, FallbackEngine, OpenTerminal, HotspotToggle,
-    StatusText = 200, PercentText = 201
+    BrowseBrowser, FallbackEngine, OpenTerminal, HotspotToggle, HomeShortcut, ClipboardShortcut,
+    SystemShortcut, Customize, ResetLayout,
+    StatusText = 200, PercentText = 201, LayoutFirst = 300
+};
+
+enum class ButtonRole {
+    SecondaryPill,
+    PrimaryCta,
+    BackCircle,
+    ToggleCard,
+    Segment,
+    SettingsRow,
+    CheckboxRow,
+    MutePill,
+    EditorTile
+};
+
+struct OverviewAction {
+    Control id{};
+    const wchar_t* name{};
+};
+
+struct OverviewGroup {
+    int x, y, width, height;
+    std::array<OverviewAction, 5> actions;
+
+    int Count() const {
+        return static_cast<int>(std::count_if(actions.begin(), actions.end(),
+            [](const auto& action) { return action.name != nullptr; }));
+    }
+};
+
+constexpr std::array<OverviewAction, ButtonLayout::Keys.size()> Actions{{
+    { HomeShortcut, L"Home" }, { Timer, L"Timer" }, { ClipboardShortcut, L"Clipboard history" },
+    { Shelf, L"Shelf" }, { SystemShortcut, L"System statistics" }, { WifiTab, L"Wi-Fi" },
+    { BluetoothTab, L"Bluetooth" }, { HotspotToggle, L"Hotspot" }, { SoundTab, L"Sound" },
+    { DisplayTab, L"Display" }, { SearchTab, L"Search apps and files" }, { NotchTab, L"Notch settings" },
+    { Prev, L"Previous track" }, { Play, L"Play or pause" }, { Next, L"Next track" }, { Lyrics, L"Lyrics" }
+}};
+
+const OverviewAction& Info(Action action) { return Actions[static_cast<std::size_t>(action)]; }
+ButtonLayout& Layout() {
+    static auto layout = ButtonLayout::Load(shell::Setting(L"button_layout", L""));
+    return layout;
+}
+
+constexpr int PageGutter = 16;
+constexpr int HeaderDividerY = 52;
+constexpr int CardWidth = PanelWidth - 2 * PageGutter;
+constexpr int CardFillPct = 6;
+constexpr int LayoutX = 21, LayoutColumn = 55, LayoutRow = 48, HeaderY = 82, ControlsY = 158;
+constexpr std::size_t GridColumns = 6;
+int LayoutControlRows() { return static_cast<int>((Layout().controls.size() + GridColumns - 1) / GridColumns); }
+int LayoutHeight() { return ControlsY + LayoutControlRows() * LayoutRow + 32; }
+
+constexpr int SearchFieldTop = 62, SearchFieldHeight = 38, SearchListTop = 108;
+constexpr int SearchRowHeight = 36, SearchMaxRows = 5;
+constexpr int SearchFooterHeight = 62;
+
+struct LayoutDrop {
+    bool header;
+    std::size_t index;
+    bool allowed;
+};
+
+struct LayoutDrag {
+    Action action;
+    POINT origin;
+    bool moving = false;
+    std::optional<LayoutDrop> drop;
 };
 
 struct Secret {
@@ -55,10 +129,27 @@ struct Secret {
 using Completion = std::function<void()>;
 
 struct ListRow {
-    std::wstring title, detail;
+    std::wstring title, detail, tag;
     wchar_t glyph = 0;
     bool active = false;
     bool secured = false;
+    int accentKind = 0; // 0=neutral, 1=blue(web/bt), 2=green(active/math), 3=amber(folder), 4=purple(app)
+};
+
+struct ControlAnim {
+    float hover = 0.f, press = 0.f, toggle = 0.f;
+    float targetHover = 0.f, targetPress = 0.f, targetToggle = 0.f;
+    bool init = false;
+};
+
+struct RowAnim {
+    float hover = 0.f, target = 0.f;
+    bool init = false;
+};
+
+struct IconCache {
+    winrt::com_ptr<ID2D1StrokeStyle> stroke;
+    std::map<std::string_view, winrt::com_ptr<ID2D1PathGeometry>> paths;
 };
 
 struct Canvas {
@@ -66,30 +157,41 @@ struct Canvas {
     HBITMAP dib{};
     int w = 0, h = 0;
     winrt::com_ptr<ID2D1Factory> factory;
+    IconCache icons;
     winrt::com_ptr<ID2D1DCRenderTarget> rt;
     winrt::com_ptr<ID2D1SolidColorBrush> brush;
-    winrt::com_ptr<IDWriteTextFormat> tfBody, tfChip, tfSupport, tfIcon;
+    winrt::com_ptr<IDWriteTextFormat> tfBody, tfChip, tfSupport, tfIcon, tfTile, tfRowTitle, tfRowSub, tfBadge, tfSection;
 };
 
 struct Panel {
+    HWND tooltip{};
     HWND window{}, title{}, summary{}, status{}, percent{};
-    HFONT font{}, heading{}, support{}, icons{};
+    HFONT font{}, heading{}, support{}, icons{}, sectionFont{}, percentFont{};
     HBRUSH background{}, fieldBrush{}, listBrush{};
     COLORREF surface = RGB(0, 0, 0);
     Theme theme = Theme::Sequoia;
     int activeStyle = StyleNotch;
     int hoverRow = -1;
-    int panelW = PanelWidth, panelH = PanelHeight;
+    int panelW = OverviewWidth, panelH = OverviewHeight;
     int searchLayoutW = 0, searchLayoutH = 0;
     UINT dpi = 96;
     Page page = Page::Overview;
-    AppFilter appFilter = AppFilter::All;
     bool active = false, refresh = false, promptVisible = false;
     bool remember = false, modalOpen = false, clipped = false;
-    bool wifiFollowUpScan = false, confirmKillSafe = false;
-    bool radioTarget = false, requestedSearch = false, focusSearchPending = false;
+    bool wifiFollowUpScan = false;
+    bool radioTarget = false, focusSearchPending = false, toggleHotspotPending = false;
+    bool promptHasInput = false;
+    std::optional<Page> requestedPage;
+    std::optional<LayoutDrag> drag;
     bool searchDirectMode = false, capturingHotkey = false;
     BYTE alpha = 255;
+    double pageFadeStart = 0, animAt = 0;
+    float outerOpacity = 1.f, pageAlphaFactor = 1.f;
+    bool animClockOn = false, suppressPageFade = true;
+    RECT clipRgnRect{};
+    int clipRgnArc = -1;
+    std::map<UINT, ControlAnim> controlAnims;
+    std::map<int, RowAnim> rowAnims;
     RadioState radio = RadioState::Unknown;
     std::optional<Network> network;
     std::shared_ptr<PairPrompt> pairing;
@@ -99,7 +201,6 @@ struct Panel {
     WifiList wifi;
     std::vector<Device> bluetooth;
     std::vector<AudioOutput> outputs;
-    std::vector<RunningApp> apps, filteredApps;
     std::vector<SearchItem> searchItems, fileItems;
     std::vector<BrowserOption> browsers;
     std::vector<ListRow> listRows;
@@ -111,9 +212,63 @@ struct Panel {
     ULONGLONG lastBrightnessSend = 0;
     Audio audio;
     std::vector<HWND> controls;
+    std::vector<HWND> sectionLabels;
+    std::vector<OverviewGroup> overviewGroups;
     Canvas canvas;
 };
 Panel panel;
+
+void SetupPage(Page page);
+bool LayoutPointer(HWND button, UINT message, LPARAM l);
+void FinishLayoutDrag();
+void StartAnimClock();
+void StopAnimClock();
+void SyncAlpha();
+void StepAnimations();
+
+void BuildOverviewGroups() {
+    const auto& controls = Layout().controls;
+    const int shortcuts = std::clamp(static_cast<int>(controls.size()) - 9, 1, 4);
+    const struct { int x, y, w, h, capacity; } slots[] = {
+        { 12, 8, 132, 38, 3 }, { 152, 8, 80, 38, 2 }, { 12, 54, 220, 34, shortcuts },
+        { 12, 96, 172, 38, 3 }, { 192, 96, 40, 38, 1 }, { 12, 142, 220, 34, 4 }
+    };
+    std::size_t index = 0;
+    panel.overviewGroups.clear();
+    for (const auto& slot : slots) {
+        if (index == controls.size()) break;
+        OverviewGroup group{ slot.x, slot.y, slot.w, slot.h, {} };
+        for (int i = 0; i < slot.capacity && index < controls.size(); ++i)
+            group.actions[i] = Info(controls[index++]);
+        panel.overviewGroups.push_back(group);
+    }
+}
+
+int OverviewPanelHeight() {
+    if (panel.overviewGroups.empty()) BuildOverviewGroups();
+    return panel.overviewGroups.size() > 5 ? 204 : OverviewHeight + 8;
+}
+
+int SearchPageHeight(int rowCount) {
+    const int listH = std::clamp(rowCount, 1, SearchMaxRows) * SearchRowHeight;
+    const int btnY = SearchListTop + listH + 18;
+    return btnY + SearchFooterHeight;
+}
+
+PanelSize PageDimensions(Page page) {
+    switch (page) {
+    case Page::Overview: return { OverviewWidth, OverviewPanelHeight() };
+    case Page::Wifi:
+    case Page::Bluetooth: return { PanelWidth, PanelHeight };
+    case Page::Sound: return { PanelWidth, 314 };
+    case Page::Display: return { PanelWidth, 192 };
+    case Page::Notch: return { PanelWidth, 310 };
+    case Page::Search: return { SearchWidth, SearchPageHeight(panel.searchItems.empty() ? SearchMaxRows : static_cast<int>(panel.searchItems.size())) };
+    case Page::SearchSettings: return { PanelWidth, 326 };
+    case Page::Layout: return { PanelWidth, LayoutHeight() };
+    }
+    return { PanelWidth, PanelHeight };
+}
 
 int Px(int pt) { return MulDiv(pt, panel.dpi, 96); }
 float Dip(int px) { return px * 96.f / panel.dpi; }
@@ -124,7 +279,10 @@ void Write(HWND window, const std::wstring& text) {
     if (!window) return;
     wchar_t previous[512]{};
     GetWindowTextW(window, previous, static_cast<int>(std::size(previous)));
-    if (text != previous) SetWindowTextW(window, text.c_str());
+    if (text != previous) {
+        SetWindowTextW(window, text.c_str());
+        InvalidateRect(window, nullptr, FALSE);
+    }
 }
 void Status(const std::wstring& text) { Write(panel.status, text); }
 void StatusHold(const std::wstring& text, DWORD ms = 3500) {
@@ -156,10 +314,37 @@ D2D1_COLOR_F D2DColor(COLORREF color, float alpha = 1.f) {
     return D2D1::ColorF(GetRValue(color) / 255.f, GetGValue(color) / 255.f, GetBValue(color) / 255.f, alpha);
 }
 
+D2D1_COLOR_F LerpColor(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) {
+    t = std::clamp(t, 0.f, 1.f);
+    return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
+                        a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
+}
+
+float CardRadius() { return Leopard() ? 6.f : panel.theme == Theme::Golden ? 14.f : 12.f; }
 float ChipRadius(float heightDip) {
     if (Leopard()) return 5.f;
     if (Glassy()) return heightDip / 2.f;
     return 9.f;
+}
+
+D2D1_COLOR_F AccentBlue() {
+    return Leopard() ? D2D1::ColorF(0.22f, 0.52f, 0.96f, 1.f) : D2D1::ColorF(0.04f, 0.52f, 1.0f, 1.f);
+}
+
+D2D1_COLOR_F AccentGreen() {
+    return D2D1::ColorF(0.19f, 0.82f, 0.35f, 1.f);
+}
+
+D2D1_COLOR_F AccentAmber() {
+    return D2D1::ColorF(1.0f, 0.62f, 0.04f, 1.f);
+}
+
+D2D1_COLOR_F AccentPurple() {
+    return D2D1::ColorF(0.69f, 0.32f, 0.87f, 1.f);
+}
+
+D2D1_COLOR_F AccentRed() {
+    return D2D1::ColorF(1.0f, 0.27f, 0.23f, 1.f);
 }
 
 void ReleaseSurface() {
@@ -176,6 +361,12 @@ void ReleaseCanvas() {
     panel.canvas.tfChip = nullptr;
     panel.canvas.tfSupport = nullptr;
     panel.canvas.tfIcon = nullptr;
+    panel.canvas.tfTile = nullptr;
+    panel.canvas.tfRowTitle = nullptr;
+    panel.canvas.tfRowSub = nullptr;
+    panel.canvas.tfBadge = nullptr;
+    panel.canvas.tfSection = nullptr;
+    panel.canvas.icons = {};
     panel.canvas.factory = nullptr;
 }
 
@@ -233,47 +424,62 @@ void DrawD2DText(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, IDWriteTextF
     rt->DrawText(text.c_str(), static_cast<UINT32>(text.size()), tf, rect, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void DrawChip(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float rad, int level, bool selected) {
+void DrawCard(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float rad,
+              int fillPct = CardFillPct, float borderAlpha = 0.15f, bool highlighted = false) {
+    const auto rr = D2D1::RoundedRect(r, rad, rad);
+    br->SetColor(D2DColor(ChipFill(fillPct)));
+    rt->FillRoundedRectangle(rr, br);
+    if (Glassy()) {
+        vidro::Borda(rt, r, rad, 1.f, true, panel.theme == Theme::Golden ? 0.9f : 0.6f, true, highlighted ? 0.8f : 0.f);
+    } else {
+        br->SetColor(highlighted ? D2D1::ColorF(0.45f, 0.72f, 1.f, 0.72f)
+                                 : D2D1::ColorF(1, 1, 1, Leopard() ? std::max(borderAlpha, 0.22f) : borderAlpha));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
+            std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
+    }
+}
+
+void DrawChip(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float rad,
+              float hoverBlend, float pressBlend, float selectBlend) {
+    hoverBlend = std::clamp(hoverBlend, 0.f, 1.f);
+    pressBlend = std::clamp(pressBlend, 0.f, 1.f);
+    selectBlend = std::clamp(selectBlend, 0.f, 1.f);
     auto rr = D2D1::RoundedRect(r, rad, rad);
     if (Leopard()) {
-        if (selected) {
-            br->SetColor(D2D1::ColorF(0.16f, 0.42f, 0.92f, 1));
-            rt->FillRoundedRectangle(rr, br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(
-                D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, (r.top + r.bottom) / 2),
-                std::max(0.f, rad - 1), std::max(0.f, rad - 1)), br);
-            br->SetColor(D2D1::ColorF(0, 0, 0, 0.50f));
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad), br, 0.75f);
-            return;
-        }
-        const float alpha = level >= 2 ? 0.22f : level == 1 ? 0.15f : 0.09f;
-        br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
+        const float normalAlpha = 0.09f + 0.06f * hoverBlend + 0.07f * pressBlend;
+        const auto fill = selectBlend > 0.005f
+            ? LerpColor(D2D1::ColorF(1, 1, 1, normalAlpha), D2D1::ColorF(0.16f, 0.42f, 0.92f, 1.f), selectBlend)
+            : D2D1::ColorF(1, 1, 1, normalAlpha);
+        br->SetColor(fill);
         rt->FillRoundedRectangle(rr, br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f + 0.20f * selectBlend));
         rt->FillRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, (r.top + r.bottom) / 2),
             std::max(0.f, rad - 1), std::max(0.f, rad - 1)), br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
+        br->SetColor(LerpColor(D2D1::ColorF(1, 1, 1, 0.26f), D2D1::ColorF(0, 0, 0, 0.50f), selectBlend));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad), br, 1.f);
+            D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad),
+            br, 1.f - 0.25f * selectBlend);
         return;
     }
-    const float alpha = level >= 2 ? 0.22f : (level == 1 || selected) ? 0.15f : 0.09f;
+    const float lift = std::max(hoverBlend, selectBlend);
+    const float restAlpha = 0.09f + 0.07f * lift;
+    const float alpha = restAlpha + (0.22f - restAlpha) * pressBlend;
     br->SetColor(D2D1::ColorF(1, 1, 1, alpha));
     rt->FillRoundedRectangle(rr, br);
     if (Glassy()) {
         const float strength = panel.theme == Theme::Golden ? 0.9f : 0.6f;
-        vidro::Borda(rt, r, rad, 1.f, true, strength, true, (level >= 1 || selected) ? 1.f : 0.f);
-        if (selected) {
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f));
+        vidro::Borda(rt, r, rad, 1.f, true, strength, true, std::max({ hoverBlend, pressBlend, selectBlend }));
+        if (selectBlend > 0.01f) {
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f * selectBlend));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(
                 D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
                 std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
         }
-    } else if (selected) {
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.28f));
+    } else {
+        const float borderAlpha = 0.11f + 0.17f * selectBlend + 0.04f * hoverBlend * (1.f - selectBlend);
+        br->SetColor(D2D1::ColorF(1, 1, 1, borderAlpha));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
             std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
@@ -287,21 +493,320 @@ wchar_t ButtonGlyph(UINT id) {
     case SoundTab: return 0xE767;
     case DisplayTab: return 0xE706;
     case NotchTab: return 0xE9E9;
-    case AppsTab: return 0xE71D;
     case SearchTab: return 0xE721;
     case SearchSettingsBtn: return 0xE713;
     case Timer: return 0xE916;
     case Shelf: return 0xE7B8;
-    case KillSafe: return 0xE7E8;
     case OpenTerminal: return 0xE756;
     case HotspotToggle: return 0xE704;
     default: return L'\0';
     }
 }
 
+// SVG path data in a 24 by 24 viewBox. The same outlines work across themes and DPI scales.
+std::string_view ButtonPath(UINT id, bool lyricsEnabled = false) {
+    switch (id) {
+    case Back: return "M 15 5 L 8 12 L 15 19";
+    case ChevronRight: return "M 9 6 L 15 12 L 9 18";
+    case HomeShortcut: return "M 3 11 L 12 3 L 21 11 M 5 9 L 5 21 L 10 21 L 10 15 L 14 15 L 14 21 L 19 21 L 19 9";
+    case ClipboardShortcut: return "M 8 5 L 5 5 L 5 21 L 19 21 L 19 5 L 16 5 M 8 3 L 16 3 L 16 7 L 8 7 Z M 8 12 L 16 12 M 8 16 L 14 16";
+    case SystemShortcut: return "M 3 4 L 21 4 L 21 20 L 3 20 Z M 6 13 L 9 13 L 11 8 L 14 16 L 16 12 L 18 12";
+    case Customize: return "M 3 5 L 8 5 L 8 10 L 3 10 Z M 16 14 L 21 14 L 21 19 L 16 19 Z M 11 7 L 19 7 L 19 10 M 13 17 L 5 17 L 5 14";
+    case ResetLayout: return ButtonPath(Refresh);
+    case WifiTab: return "M 3 8 Q 12 0 21 8 M 6 12 Q 12 7 18 12 M 9 16 Q 12 13 15 16 M 12 20 L 12 20.1";
+    case RadioToggle:
+        return ButtonPath(panel.radio == RadioState::Off ? (panel.page == Page::Wifi ? WifiOff : BluetoothOff)
+                                                         : (panel.page == Page::Wifi ? WifiTab : BluetoothTab));
+    case WifiOff: return "M 3 8 Q 12 0 21 8 M 6 12 Q 12 7 18 12 M 9 16 Q 12 13 15 16 M 12 20 L 12 20.1 M 3 3 L 21 21";
+    case BluetoothTab: return "M 5 6 L 19 18 L 12 22 L 12 2 L 19 6 L 5 18";
+    case BluetoothOff: return "M 5 6 L 19 18 L 12 22 L 12 2 L 19 6 L 5 18 M 3 3 L 21 21";
+    case HotspotToggle: return "M 12 13 L 12 21 M 9 21 L 15 21 M 12 10 L 12 10.2 M 8 6 Q 4 10 8 14 M 16 6 Q 20 10 16 14 M 5 3 Q -2 10 5 17 M 19 3 Q 26 10 19 17";
+    case SoundTab:
+    case Mute:
+        return id == Mute && panel.audio.muted
+            ? "M 3 9 L 7 9 L 12 5 L 12 19 L 7 15 L 3 15 Z M 16 9 L 22 15 M 22 9 L 16 15"
+            : "M 3 9 L 7 9 L 12 5 L 12 19 L 7 15 L 3 15 Z M 16 8 Q 20 12 16 16 M 19 5 Q 25 12 19 19";
+    case DisplayTab: return "M 3 4 L 21 4 L 21 17 L 3 17 Z M 12 17 L 12 21 M 7 21 L 17 21";
+    case NotchTab:
+    case StyleNotch: return "M 3 5 L 21 5 M 6 5 L 6 11 Q 6 14 9 14 L 15 14 Q 18 14 18 11 L 18 5";
+    case StylePill: return "M 7 8 L 17 8 Q 21 8 21 12 Q 21 16 17 16 L 7 16 Q 3 16 3 12 Q 3 8 7 8 Z";
+    case StyleActivity: return "M 2 12 L 6 12 L 9 5 L 13 19 L 16 12 L 22 12";
+    case SearchTab: return "M 17 10 Q 17 17 10 17 Q 3 17 3 10 Q 3 3 10 3 Q 17 3 17 10 Z M 15 15 L 21 21";
+    case Timer: return "M 20 13 Q 20 21 12 21 Q 4 21 4 13 Q 4 5 12 5 Q 20 5 20 13 Z M 9 2 L 15 2 M 12 8 L 12 13 L 16 15";
+    case Shelf: return "M 3 14 L 6 6 L 18 6 L 21 14 L 21 20 L 3 20 Z M 3 14 L 8 14 L 10 17 L 14 17 L 16 14 L 21 14";
+    case Prev: return "M 5 5 L 5 19 M 19 5 L 8 12 L 19 19 Z";
+    case Play:
+        return ilha::MediaPlaying() ? "M 8 5 L 8 19 M 16 5 L 16 19" : "M 7 4 L 20 12 L 7 20 Z";
+    case Next: return "M 19 5 L 19 19 M 5 5 L 16 12 L 5 19 Z";
+    case Lyrics:
+        return lyricsEnabled
+            ? "M 3 6 L 21 6 L 21 18 L 3 18 Z M 6 10 L 10 10 M 13 10 L 18 10 M 6 14 L 18 14"
+            : "M 3 6 L 21 6 L 21 18 L 3 18 Z M 3 3 L 21 21";
+    case Refresh: return "M 20 10 Q 18 3 12 3 Q 4 3 4 12 Q 4 21 12 21 Q 17 21 20 16 M 15 10 L 20 10 L 20 4";
+    case Primary:
+        if (panel.page == Page::Wifi || panel.page == Page::Bluetooth)
+            return "M 10 7 L 13 4 Q 16 1 19 4 Q 22 7 19 10 L 16 13 M 14 17 L 11 20 Q 8 23 5 20 Q 2 17 5 14 L 8 11 M 8 16 L 16 8";
+        if (panel.page == Page::SearchSettings) return "M 4 12 L 9 17 L 20 6";
+        return "M 13 4 L 20 4 L 20 11 M 20 4 L 10 14 M 9 6 L 4 6 L 4 20 L 18 20 L 18 15";
+    case Settings:
+    case SearchSettingsBtn: return "M 4 5 L 4 19 M 12 5 L 12 19 M 20 5 L 20 19 M 2 9 L 6 9 M 10 15 L 14 15 M 18 10 L 22 10";
+    case Remember: return "M 5 12 L 10 17 L 19 7";
+    case Submit: return "M 4 12 L 9 17 L 20 6";
+    case Cancel: return "M 6 6 L 18 18 M 18 6 L 6 18";
+    case Themes: return "M 12 3 Q 21 3 21 11 Q 21 15 17 15 L 14 15 Q 12 15 13 18 Q 14 21 11 21 Q 3 21 3 12 Q 3 3 12 3 Z M 8 9 L 8 9.1 M 12 6 L 12 6.1 M 17 9 L 17 9.1 M 7 14 L 7 14.1";
+    case AutoHide: return "M 4 8 Q 12 2 20 8 Q 23 12 20 16 Q 12 22 4 16 Q 1 12 4 8 Z M 3 3 L 21 21";
+    case SearchBrowserBtn:
+    case FallbackEngine: return "M 21 12 Q 21 21 12 21 Q 3 21 3 12 Q 3 3 12 3 Q 21 3 21 12 Z M 3 12 L 21 12 M 12 3 Q 4 12 12 21 Q 20 12 12 3";
+    case HotkeyPreset1:
+    case HotkeyPreset2:
+    case HotkeyCapture: return "M 3 5 L 21 5 L 21 19 L 3 19 Z M 7 10 L 7 10.1 M 12 10 L 12 10.1 M 17 10 L 17 10.1 M 8 15 L 16 15";
+    case BrowseBrowser: return "M 3 7 L 10 7 L 12 10 L 21 10 L 21 20 L 3 20 Z M 3 7 L 3 4 L 11 4";
+    case OpenTerminal: return "M 3 5 L 21 5 L 21 19 L 3 19 Z M 7 9 L 10 12 L 7 15 M 13 15 L 17 15";
+    default: return {};
+    }
+}
+
+constexpr std::string_view SunIconPath =
+    "M 12 8 Q 16 8 16 12 Q 16 16 12 16 Q 8 16 8 12 Q 8 8 12 8 Z "
+    "M 12 2 L 12 4.5 M 12 19.5 L 12 22 M 2 12 L 4.5 12 M 19.5 12 L 22 12 "
+    "M 5 5 L 6.8 6.8 M 17.2 17.2 L 19 19 M 19 5 L 17.2 6.8 M 6.8 17.2 L 5 19";
+
+constexpr std::string_view LockIconPath =
+    "M 8 10 L 8 7 Q 8 3 12 3 Q 16 3 16 7 L 16 10 "
+    "M 5 10 L 19 10 L 19 20 L 5 20 Z M 12 14 L 12 16.5";
+
+void DrawSvgIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, std::string_view path, D2D1_RECT_F bounds,
+                 ID2D1Factory* factory, IconCache& cache, float maxSize = 18.f, float strokeWidth = 2.f) {
+    if (path.empty() || !factory) return;
+    auto& geometry = cache.paths[path];
+    if (!geometry) {
+        winrt::com_ptr<ID2D1PathGeometry> parsed;
+        winrt::com_ptr<ID2D1GeometrySink> sink;
+        if (FAILED(factory->CreatePathGeometry(parsed.put())) || FAILED(parsed->Open(sink.put()))) return;
+        const char* pos = path.data();
+        const char* end = pos + path.size();
+        auto skip = [&] { while (pos != end && *pos == ' ') ++pos; };
+        auto number = [&] {
+            skip();
+            float value = 0.f;
+            auto result = std::from_chars(pos, end, value);
+            pos = result.ptr;
+            return value;
+        };
+        auto point = [&] {
+            const float x = number();
+            return D2D1::Point2F(x, number());
+        };
+        bool open = false;
+        for (skip(); pos != end; skip()) {
+            switch (*pos++) {
+            case 'M':
+                if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->BeginFigure(point(), D2D1_FIGURE_BEGIN_HOLLOW);
+                open = true;
+                break;
+            case 'L': sink->AddLine(point()); break;
+            case 'Q': {
+                auto control = point();
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(control, point()));
+                break;
+            }
+            case 'Z': sink->EndFigure(D2D1_FIGURE_END_CLOSED); open = false; break;
+            default: return;
+            }
+        }
+        if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        if (FAILED(sink->Close())) return;
+        geometry = std::move(parsed);
+    }
+    if (!cache.stroke) {
+        auto style = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        factory->CreateStrokeStyle(style, nullptr, 0, cache.stroke.put());
+    }
+    const float width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    const float size = std::min({ width - 4, height - 4, maxSize });
+    if (size <= 0) return;
+    D2D1_MATRIX_3X2_F old{};
+    rt->GetTransform(&old);
+    const float scale = size / 24.f;
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                     D2D1::Matrix3x2F::Translation(bounds.left + (width - size) / 2, bounds.top + (height - size) / 2) * old);
+    rt->DrawGeometry(geometry.get(), brush, strokeWidth, cache.stroke.get());
+    rt->SetTransform(old);
+}
+
+void DrawSvgIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, std::string_view path, float width, float height) {
+    DrawSvgIcon(rt, brush, path, D2D1::RectF(0, 0, width, height), panel.canvas.factory.get(), panel.canvas.icons, 19.f);
+}
+
+void DrawToggleSwitch(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float pos, D2D1_COLOR_F onColor) {
+    pos = std::clamp(pos, 0.f, 1.f);
+    const float h = r.bottom - r.top;
+    const float rad = h / 2.f;
+    br->SetColor(LerpColor(D2D1::ColorF(1, 1, 1, 0.16f), onColor, pos));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+    if (pos < 0.99f) {
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f * (1.f - pos)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 1.f);
+    }
+    const float knobR = (h - 4.f) / 2.f;
+    const float knobMinX = r.left + 2.f + knobR;
+    const float knobMaxX = r.right - 2.f - knobR;
+    const float knobX = knobMinX + (knobMaxX - knobMinX) * pos;
+    const float knobY = (r.top + r.bottom) / 2.f;
+    br->SetColor(D2D1::ColorF(0, 0, 0, 0.28f));
+    rt->FillEllipse(D2D1::Ellipse({ knobX, knobY + 0.6f }, knobR, knobR), br);
+    br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    rt->FillEllipse(D2D1::Ellipse({ knobX, knobY }, knobR, knobR), br);
+}
+
+void DrawIconBadge(ID2D1DCRenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F box,
+                   D2D1_COLOR_F fill, std::string_view svgPath, wchar_t fallbackGlyph,
+                   D2D1_COLOR_F iconInk, float radius = -1.f) {
+    const float h = box.bottom - box.top;
+    const float rad = radius >= 0.f ? radius : (Leopard() ? 6.f : h / 2.f);
+    br->SetColor(fill);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(box, rad, rad), br);
+    if (!svgPath.empty()) {
+        br->SetColor(iconInk);
+        DrawSvgIcon(rt, br, svgPath, box, panel.canvas.factory.get(), panel.canvas.icons, std::min(15.f, h * 0.56f), 2.1f);
+    } else if (fallbackGlyph && panel.canvas.tfIcon) {
+        const wchar_t ch[2]{ fallbackGlyph, 0 };
+        DrawD2DText(rt, br, panel.canvas.tfIcon.get(), ch, box, iconInk);
+    }
+}
+
+std::wstring ActiveThemeLabel() {
+    switch (panel.theme) {
+    case Theme::Tahoe: return L"Tahoe";
+    case Theme::Golden: return L"Golden Gate";
+    case Theme::Leopard: return L"Leopard";
+    default: return L"Sequoia";
+    }
+}
+
+std::wstring ActiveAutoHideLabel() {
+    const int secs = ilha::AutoHideSeconds();
+    if (secs <= 0) return L"Off";
+    if (secs % 60 == 0 && secs >= 60) return std::to_wstring(secs / 60) + L"m";
+    return std::to_wstring(secs) + L"s";
+}
+
+void UpdateNotchHeader() {
+    if (panel.page != Page::Notch) return;
+    const wchar_t* styleName = panel.activeStyle == StylePill ? L"Pill"
+        : panel.activeStyle == StyleActivity ? L"Activity only" : L"Notch";
+    Write(panel.summary, std::wstring(L"Style: ") + styleName + L" · Theme: " + ActiveThemeLabel());
+}
+
 void ChangeLevel(WPARAM w, HWND slider);
+void InvalidateListRow(HWND list, int row);
+
+void SyncAlpha() {
+    if (!panel.window) return;
+    const BYTE target = static_cast<BYTE>(std::lround(std::clamp(panel.outerOpacity * panel.pageAlphaFactor, 0.f, 1.f) * 255.f));
+    if (target != panel.alpha) {
+        panel.alpha = target;
+        SetLayeredWindowAttributes(panel.window, 0, panel.alpha, LWA_ALPHA);
+    }
+}
+
+void StartAnimClock() {
+    if (anim::reduceMotion || !panel.window || !panel.active || panel.animClockOn) return;
+    panel.animAt = anim::Now();
+    panel.animClockOn = true;
+    ui::FrameClock(panel.window, AnimFrameMsg, true);
+}
+
+void StopAnimClock() {
+    if (!panel.animClockOn) return;
+    panel.animClockOn = false;
+    if (panel.window) ui::FrameClock(panel.window, AnimFrameMsg, false);
+}
+
+void StepAnimations() {
+    if (!panel.active || !panel.window) {
+        StopAnimClock();
+        return;
+    }
+    double now = anim::Now();
+    float dt = static_cast<float>(std::clamp(now - panel.animAt, 1.0, 50.0));
+    panel.animAt = now;
+    if (anim::reduceMotion) {
+        panel.pageFadeStart = 0;
+        panel.pageAlphaFactor = 1.f;
+        SyncAlpha();
+        StopAnimClock();
+        return;
+    }
+    bool needMore = false;
+    if (panel.pageFadeStart > 0) {
+        const float u = std::clamp(static_cast<float>((now - panel.pageFadeStart) / 165.0), 0.f, 1.f);
+        const float next = u >= 1.f ? 1.f : 0.08f + 0.92f * anim::Bezier(u, 0.22f, 1.f, 0.36f, 1.f);
+        if (std::fabs(next - panel.pageAlphaFactor) > 0.002f || u >= 1.f) {
+            panel.pageAlphaFactor = next;
+            SyncAlpha();
+        }
+        if (panel.focusSearchPending && panel.page == Page::Search && panel.alpha > 0 && IsWindowVisible(panel.window)) {
+            panel.focusSearchPending = false;
+            SetForegroundWindow(panel.window);
+            if (HWND box = Item(SearchBox)) {
+                SetFocus(box);
+                SendMessageW(box, EM_SETSEL, 0, -1);
+            }
+        }
+        if (u < 1.f) needMore = true;
+        else panel.pageFadeStart = 0;
+    }
+    auto stepVal = [dt](float& val, float target, float tauMs) {
+        if (std::fabs(target - val) <= 0.004f) {
+            if (val != target) { val = target; return true; }
+            return false;
+        }
+        val += (target - val) * (1.f - std::exp(-dt / tauMs));
+        if (std::fabs(target - val) <= 0.004f) val = target;
+        return true;
+    };
+    for (auto it = panel.controlAnims.begin(); it != panel.controlAnims.end(); ) {
+        HWND btn = Item(static_cast<Control>(it->first));
+        if (!btn) {
+            it = panel.controlAnims.erase(it);
+            continue;
+        }
+        auto& a = it->second;
+        bool dirty = false;
+        dirty |= stepVal(a.hover, a.targetHover, 55.f);
+        dirty |= stepVal(a.press, a.targetPress, 40.f);
+        dirty |= stepVal(a.toggle, a.targetToggle, 75.f);
+        if (dirty) InvalidateRect(btn, nullptr, FALSE);
+        if (a.hover != a.targetHover || a.press != a.targetPress || a.toggle != a.targetToggle) needMore = true;
+        ++it;
+    }
+    if (HWND list = Item(Devices)) {
+        for (auto it = panel.rowAnims.begin(); it != panel.rowAnims.end(); ) {
+            auto& r = it->second;
+            const bool dirty = stepVal(r.hover, r.target, 55.f);
+            if (dirty) InvalidateListRow(list, it->first);
+            if (r.hover != r.target) {
+                needMore = true;
+                ++it;
+            } else if (r.target == 0.f && r.hover <= 0.004f) {
+                it = panel.rowAnims.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    } else {
+        panel.rowAnims.clear();
+    }
+    if (!needMore) StopAnimClock();
+}
 
 LRESULT CALLBACK HoverButton(HWND button, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (panel.page == Page::Layout && GetDlgCtrlID(button) >= LayoutFirst && LayoutPointer(button, message, l))
+        return 0;
     if (message == WM_MOUSEMOVE) {
         TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE | TME_QUERY, button, 0 };
         if (TrackMouseEvent(&track) && !(track.dwFlags & TME_LEAVE)) {
@@ -311,10 +816,16 @@ LRESULT CALLBACK HoverButton(HWND button, UINT message, WPARAM w, LPARAM l, UINT
         }
     } else if (message == WM_MOUSELEAVE || message == WM_CAPTURECHANGED) {
         InvalidateRect(button, nullptr, FALSE);
+    } else if (message == WM_NCDESTROY && panel.tooltip) {
+        TTTOOLINFOW tool{ sizeof(tool) };
+        tool.hwnd = panel.window;
+        tool.uId = reinterpret_cast<UINT_PTR>(button);
+        SendMessageW(panel.tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
     } else if (button == Item(Remember)) {
         if (message == BM_GETCHECK) return panel.remember ? BST_CHECKED : BST_UNCHECKED;
         if (message == BM_SETCHECK) {
             panel.remember = w == BST_CHECKED;
+            Write(button, panel.remember ? L"Remember this network" : L"Remember this network");
             InvalidateRect(button, nullptr, FALSE);
             return 0;
         }
@@ -358,12 +869,12 @@ LRESULT CALLBACK ListProc(HWND list, UINT message, WPARAM w, LPARAM l, UINT_PTR,
         GetClientRect(list, &client);
         const int widthPx = client.right - client.left;
         const int heightPx = client.bottom - client.top;
-        if (auto* rt = BeginCanvas(widthPx, heightPx, ChipFill(5))) {
+        if (auto* rt = BeginCanvas(widthPx, heightPx, ChipFill(CardFillPct))) {
             auto* br = panel.canvas.brush.get();
             if (panel.canvas.tfSupport) {
                 panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 DrawD2DText(rt, br, panel.canvas.tfSupport.get(), panel.emptyText,
-                            D2D1::RectF(8.f, 0.f, Dip(widthPx) - 8.f, Dip(heightPx)), D2DColor(Secondary));
+                            D2D1::RectF(10.f, 0.f, Dip(widthPx) - 10.f, Dip(heightPx)), D2DColor(Secondary));
                 panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
             EndCanvas(dc, 0, 0, widthPx, heightPx);
@@ -431,6 +942,25 @@ LRESULT CALLBACK SearchEditProc(HWND edit, UINT message, WPARAM w, LPARAM l, UIN
         }
         return 0;
     }
+    if (message == WM_PAINT) {
+        LRESULT res = DefSubclassProc(edit, message, w, l);
+        if (GetWindowTextLengthW(edit) == 0 && !HighContrast()) {
+            HDC dc = GetDC(edit);
+            if (dc) {
+                RECT rc{};
+                GetClientRect(edit, &rc);
+                rc.left += Px(2);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, RGB(126, 132, 142));
+                auto oldFont = SelectObject(dc, panel.font);
+                DrawTextW(dc, L"Search apps, files, math, or 'query yt'…", -1, &rc,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(dc, oldFont);
+                ReleaseDC(edit, dc);
+            }
+        }
+        return res;
+    }
     return DefSubclassProc(edit, message, w, l);
 }
 
@@ -446,8 +976,23 @@ HWND Add(const wchar_t* type, const wchar_t* text, DWORD style, int id, int x, i
 }
 
 void Button(Control id, const wchar_t* text, int x, int y, int w, int h = 28) {
-    if (HWND button = Add(WC_BUTTONW, text, WS_TABSTOP | BS_OWNERDRAW, id, x, y, w, h))
+    if (HWND button = Add(WC_BUTTONW, text, WS_TABSTOP | BS_OWNERDRAW, id, x, y, w, h)) {
         SetWindowSubclass(button, HoverButton, 1, 0);
+        if (!panel.tooltip) return;
+        TTTOOLINFOW tool{ sizeof(tool) };
+        tool.hwnd = panel.window;
+        tool.uId = reinterpret_cast<UINT_PTR>(button);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.lpszText = LPSTR_TEXTCALLBACKW;
+        SendMessageW(panel.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
+}
+
+void SectionLabel(const wchar_t* text, int x, int y, int width) {
+    if (auto window = Add(WC_STATICW, text, SS_NOPREFIX | SS_ENDELLIPSIS, 0, x, y, width, 16)) {
+        SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(panel.sectionFont ? panel.sectionFont : panel.support), TRUE);
+        panel.sectionLabels.push_back(window);
+    }
 }
 
 void CancelJob() {
@@ -490,18 +1035,6 @@ void UpdateSelection() {
     if (panel.page == Page::Sound) return;
     auto index = SendMessageW(Item(Devices), LB_GETCURSEL, 0, 0);
     bool available = index >= 0 && !Busy();
-    if (panel.page == Page::Apps) {
-        Enable(Refresh, !Busy());
-        std::wstring label = L"End task";
-        if (index >= 0 && static_cast<size_t>(index) < panel.filteredApps.size()) {
-            const auto& app = panel.filteredApps[index];
-            if (!app.killable) label = L"Admin only";
-            available &= app.killable;
-        }
-        Write(Item(Primary), label);
-        Enable(Primary, available);
-        return;
-    }
     if (panel.page == Page::Search) {
         std::wstring label = L"Open";
         bool has = index >= 0 && static_cast<size_t>(index) < panel.searchItems.size();
@@ -513,13 +1046,14 @@ void UpdateSelection() {
         Write(Item(Primary), label);
         Enable(Primary, has);
         Enable(OpenTerminal, canTerminal);
-        Status(canTerminal
-            ? L"Enter: Open  ·  Ctrl+T: Open folder in Terminal"
-            : L"Try 'scoopcast yt', 'question gpt', 'explain opus', or folder name.");
+        if (canTerminal) Status(L"Enter to open  ·  Ctrl+T for Terminal");
+        else if (has) Status(label == L"Copy" ? L"Enter to copy the result" : L"Enter to open the selected result");
+        else Status(L"Try a file name, “topic yt”, or “2+2”.");
         return;
     }
     if (panel.page == Page::SearchSettings) {
-        Enable(Primary, index >= 0 && static_cast<size_t>(index) < panel.browsers.size());
+        const bool hasBrowser = index >= 0 && static_cast<size_t>(index) < panel.browsers.size();
+        Enable(Primary, hasBrowser && !panel.browsers[index].selected);
         return;
     }
     std::wstring label = L"Connect";
@@ -574,13 +1108,22 @@ void PopulateOutputs() {
     if (!list || panel.page != Page::Sound) return;
     panel.outputs = AudioOutputs();
     panel.listRows.clear();
+    panel.rowAnims.clear();
     panel.hoverRow = -1;
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     int activeIndex = -1;
     for (size_t i = 0; i < panel.outputs.size(); ++i) {
         const auto& out = panel.outputs[i];
         if (out.active && activeIndex < 0) activeIndex = static_cast<int>(i);
-        panel.listRows.push_back({ out.name, out.active ? L"Active" : L"", 0xE7F5, out.active, false });
+        panel.listRows.push_back({
+            out.name,
+            out.active ? L"Default playback device" : L"Click to switch output",
+            out.active ? L"Active" : L"",
+            0xE7F5,
+            out.active,
+            false,
+            out.active ? 2 : 0
+        });
         const std::wstring text = out.name + (out.active ? L"  ·  Active" : L"");
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
     }
@@ -601,24 +1144,33 @@ void Populate() {
         prevBtId = panel.bluetooth[prevIndex].Id().c_str();
 
     panel.listRows.clear();
+    panel.rowAnims.clear();
     panel.hoverRow = -1;
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     int restoreIndex = -1;
     if (panel.page == Page::Wifi) {
-        std::wstring current = L"Not connected";
+        std::wstring current = panel.radio == RadioState::Off ? L"Wi-Fi is turned off" : L"Not connected";
         for (size_t i = 0; i < panel.wifi.rows.size(); ++i) {
             const auto& row = panel.wifi.rows[i];
             if (!prevWifiName.empty() && row.name == prevWifiName) restoreIndex = static_cast<int>(i);
-            std::wstring detail;
+            std::wstring detail = row.open ? L"Open network" : L"Secured";
             if (row.connected) {
-                detail = L"Connected";
-                if (current == L"Not connected") current = row.name + L"  ·  Connected";
+                detail = L"Connected · " + detail;
+                if (current == L"Not connected") current = row.name + L" · Connected";
             } else if (!row.profile.empty()) {
-                detail = L"Saved";
+                detail = L"Saved · " + detail;
             }
-            if (!detail.empty()) detail += L" · ";
-            detail += std::to_wstring(row.signal) + L"%";
-            panel.listRows.push_back({ row.name, detail, 0xE701, row.connected, !row.open });
+            const std::wstring tag = row.connected ? L"Connected · " + std::to_wstring(row.signal) + L"%"
+                                                   : std::to_wstring(row.signal) + L"%";
+            panel.listRows.push_back({
+                row.name,
+                detail,
+                tag,
+                0xE701,
+                row.connected,
+                !row.open,
+                row.connected ? 2 : !row.profile.empty() ? 1 : 0
+            });
 
             std::wstring label = row.name + L"  ·  " + std::to_wstring(row.signal) + L"%";
             if (row.connected) label += L"  ·  Connected";
@@ -626,8 +1178,8 @@ void Populate() {
             label += row.open ? L"  ·  Open" : L"  ·  Secured";
             SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         }
-        panel.emptyText = panel.wifi.locationAccessDenied ? L"Allow location access in Settings." :
-            panel.radio == RadioState::Off ? L"Wi-Fi is off." : L"No nearby networks found.";
+        panel.emptyText = panel.wifi.locationAccessDenied ? L"Allow location access in Windows Settings." :
+            panel.radio == RadioState::Off ? L"Wi-Fi is turned off." : L"No nearby networks found.";
         Write(panel.summary, current);
     } else {
         unsigned paired = 0;
@@ -641,13 +1193,25 @@ void Populate() {
             const bool isConnected = properties.HasKey(connectedKey) &&
                 winrt::unbox_value_or(properties.Lookup(connectedKey), false);
             const std::wstring state = isConnected ? L"Connected" : isPaired ? L"Paired" : L"";
+            const std::wstring detail = isConnected ? L"Active wireless connection"
+                : isPaired ? L"Paired device" : L"Available to pair";
             std::wstring name(device.Name());
-            panel.listRows.push_back({ name, state, 0xE702, isConnected, false });
+            panel.listRows.push_back({
+                name,
+                detail,
+                state,
+                0xE702,
+                isConnected,
+                false,
+                isConnected ? 2 : isPaired ? 1 : 0
+            });
             if (!state.empty()) name += L"  ·  " + state;
             SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
         }
-        panel.emptyText = panel.radio == RadioState::Off ? L"Bluetooth is off." : L"No Bluetooth devices found.";
-        Write(panel.summary, paired ? std::to_wstring(paired) + L" paired" : L"Make your device discoverable to pair.");
+        panel.emptyText = panel.radio == RadioState::Off ? L"Bluetooth is turned off." : L"No Bluetooth devices found.";
+        Write(panel.summary, panel.radio == RadioState::Off ? L"Bluetooth is off"
+            : paired ? std::to_wstring(paired) + L" paired device" + (paired == 1 ? L"" : L"s")
+                     : L"Make your device discoverable to pair");
     }
     if (restoreIndex >= 0) SendMessageW(list, LB_SETCURSEL, restoreIndex, 0);
     InvalidateRect(list, nullptr, FALSE);
@@ -655,110 +1219,60 @@ void Populate() {
     UpdateSelection();
 }
 
-void PopulateApps() {
-    HWND list = Item(Devices);
-    if (!list || panel.page != Page::Apps) return;
-    const auto prevIndex = SendMessageW(list, LB_GETCURSEL, 0, 0);
-    std::wstring prevKey;
-    if (prevIndex >= 0 && static_cast<size_t>(prevIndex) < panel.filteredApps.size())
-        prevKey = panel.filteredApps[prevIndex].key;
-
-    panel.filteredApps.clear();
-    panel.listRows.clear();
-    panel.hoverRow = -1;
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
-
-    int totalSafe = 0, restoreIndex = -1;
-    size_t safeMb = 0;
-    for (const auto& app : panel.apps) {
-        if (app.safeToKill) {
-            ++totalSafe;
-            safeMb += app.memoryMb;
-        }
-        if (panel.appFilter == AppFilter::Open && !app.hasWindow) continue;
-        if (panel.appFilter == AppFilter::Background && app.hasWindow) continue;
-        if (!prevKey.empty() && app.key == prevKey)
-            restoreIndex = static_cast<int>(panel.filteredApps.size());
-        panel.filteredApps.push_back(app);
-
-        const std::wstring mem = app.memoryMb ? std::to_wstring(app.memoryMb) + L" MB" : L"<1 MB";
-        const std::wstring tag = app.safeToKill ? L"Safe" : app.killable ? L"Kept" : L"Admin";
-        const std::wstring detail = tag + L" · " + mem;
-        panel.listRows.push_back({ app.name, detail, static_cast<wchar_t>(app.hasWindow ? 0xE737 : 0xE950), app.safeToKill, !app.killable });
-        const std::wstring label = app.name + L"  ·  " + detail;
-        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-    }
-
-    panel.emptyText = panel.appFilter == AppFilter::Open ? L"No windowed apps running."
-        : panel.appFilter == AppFilter::Background ? L"No user background apps running."
-        : L"No user apps running.";
-    Write(panel.summary, panel.apps.empty()
-        ? L"No user apps running"
-        : std::to_wstring(totalSafe) + L" safe (" + std::to_wstring(safeMb) + L" MB) · " +
-          std::to_wstring(panel.apps.size()) + L" apps");
-    Write(Item(KillSafe), totalSafe ? L"End safe (" + std::to_wstring(totalSafe) + L")" : L"End safe");
-    Enable(KillSafe, !Busy() && totalSafe > 0 && !panel.promptVisible);
-    if (restoreIndex >= 0) SendMessageW(list, LB_SETCURSEL, restoreIndex, 0);
-    else if (!panel.filteredApps.empty()) SendMessageW(list, LB_SETCURSEL, 0, 0);
-    InvalidateRect(list, nullptr, FALSE);
-    UpdateSelection();
-}
-
-void RefreshApps(std::wstring after = {}) {
-    if (Busy()) { panel.refresh = true; return; }
-    if (panel.apps.empty()) {
-        panel.emptyText = L"Scanning running apps…";
-        if (HWND list = Item(Devices)) InvalidateRect(list, nullptr, FALSE);
-    }
-    Status(after.empty() ? L"Checking running apps…" : after);
-    if (Start([after = std::move(after)](const auto&) -> Completion {
-        auto apps = ListApps();
-        return [apps = std::move(apps), after]() mutable {
-            panel.apps = std::move(apps);
-            if (panel.page == Page::Apps) {
-                PopulateApps();
-                Status(!after.empty() ? after :
-                    panel.apps.empty() ? L"No user apps running." : L"Select an app to end, or End safe.");
-            }
-        };
-    })) {
-        UpdateSelection();
-        Enable(KillSafe, false);
-    }
-}
-
-void SetupPage(Page page);
-
 void LayoutSearchControls() {
     if (panel.page != Page::Search) return;
-    const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, 7);
-    const int listH = rows * 28;
+    const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, SearchMaxRows);
+    const int listH = rows * SearchRowHeight;
     const int W = SearchWidth;
-    const int btnY = 89 + listH + 13;
-    const int statusY = btnY + 34;
-    const int H = statusY + 24;
+    const int btnY = SearchListTop + listH + 18;
+    const int H = SearchPageHeight(rows);
 
     if (panel.searchLayoutW != W || panel.searchLayoutH != H) {
         auto move = [](HWND w, int x, int y, int cw, int ch) {
             if (w) SetWindowPos(w, nullptr, Px(x), Px(y), Px(cw), Px(ch), SWP_NOZORDER | SWP_NOACTIVATE);
         };
-        move(panel.title, 88, 10, W - 100, 24);
-        move(panel.summary, 12, 36, W - 24, 16);
-        move(Item(SearchBox), 22, 58, W - 44, 18);
-        move(Item(Devices), 16, 89, W - 32, listH);
-        move(Item(Primary), 12, btnY, 78, 26);
-        move(Item(OpenTerminal), 96, btnY, 96, 26);
-        move(Item(SearchBrowserBtn), 198, btnY, W - 298, 26);
-        move(Item(Settings), W - 94, btnY, 82, 26);
-        move(panel.status, 12, statusY, W - 24, 18);
+        move(panel.title, 52, 8, 158, 22);
+        move(panel.summary, 52, 29, 158, 16);
+        move(Item(SearchBrowserBtn), 218, 13, 100, 26);
+        move(Item(Settings), 324, 13, 88, 26);
+        move(Item(SearchBox), 53, SearchFieldTop + 10, W - 79, 18);
+        move(Item(Devices), 20, SearchListTop + 5, W - 40, listH);
+        move(Item(Primary), 16, btnY, 84, 30);
+        move(Item(OpenTerminal), 106, btnY, 104, 30);
+        move(panel.status, PageGutter, btnY + 37, W - 2 * PageGutter, 16);
         panel.searchLayoutW = W;
         panel.searchLayoutH = H;
         if (panel.panelW != W || panel.panelH != H) {
             panel.panelW = W;
             panel.panelH = H;
-            InvalidateRect(panel.window, nullptr, TRUE);
+            InvalidateRect(panel.window, nullptr, FALSE);
             if (panel.active) ilha::ResizeQuickControls();
         }
+    }
+}
+
+std::wstring SearchKindTag(SearchKind kind) {
+    switch (kind) {
+    case SearchKind::WebSearch: return L"Web";
+    case SearchKind::App: return L"App";
+    case SearchKind::File: return L"File";
+    case SearchKind::Folder: return L"Folder";
+    case SearchKind::Action: return L"Notch";
+    case SearchKind::Math: return L"Calc";
+    case SearchKind::Url: return L"Link";
+    }
+    return L"";
+}
+
+int SearchAccentKind(SearchKind kind) {
+    switch (kind) {
+    case SearchKind::WebSearch:
+    case SearchKind::Url: return 1;
+    case SearchKind::Math: return 2;
+    case SearchKind::Folder: return 3;
+    case SearchKind::App:
+    case SearchKind::Action: return 4;
+    default: return 0;
     }
 }
 
@@ -794,6 +1308,7 @@ void RefreshSearchList(bool resetSelection = false) {
 
     panel.searchItems = std::move(items);
     panel.listRows.clear();
+    panel.rowAnims.clear();
     panel.hoverRow = -1;
     SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
@@ -802,11 +1317,19 @@ void RefreshSearchList(bool resetSelection = false) {
         const auto& it = panel.searchItems[i];
         const std::wstring key = it.title + L"|" + it.target;
         if (!prevKey.empty() && key == prevKey) restoreIndex = static_cast<int>(i);
-        panel.listRows.push_back({ it.title, it.subtitle, it.glyph, false, false });
+        panel.listRows.push_back({
+            it.title,
+            it.subtitle,
+            SearchKindTag(it.kind),
+            it.glyph,
+            it.kind == SearchKind::Math,
+            false,
+            SearchAccentKind(it.kind)
+        });
         const std::wstring label = it.title + (it.subtitle.empty() ? L"" : L"  ·  " + it.subtitle);
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
     }
-    panel.emptyText = panel.searchQuery.empty() ? L"Type to search…" : L"No matching apps, files, or settings.";
+    panel.emptyText = panel.searchQuery.empty() ? L"Type to search apps, files, or web shortcuts…" : L"No matching apps, files, or settings.";
     if (restoreIndex >= 0) SendMessageW(list, LB_SETCURSEL, restoreIndex, 0);
     else if (!panel.searchItems.empty()) SendMessageW(list, LB_SETCURSEL, 0, 0);
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
@@ -837,11 +1360,14 @@ void ScheduleFileSearch() {
 }
 
 void UpdateSearchHeader() {
-    const auto hk = SearchHotkey();
     const std::wstring browserLabel = ResolveBrowserLabel(SearchBrowser(), SearchBrowserName());
-    Write(panel.summary, L"Shortcut: " + FormatHotkey(hk.modifiers, hk.vk) + L" · Web app: " + browserLabel);
-    if (panel.page == Page::Search)
-        Write(Item(SearchBrowserBtn), L"App: " + browserLabel);
+    if (panel.page == Page::Search) {
+        Write(panel.summary, L"Apps, files, and the web");
+        Write(Item(SearchBrowserBtn), browserLabel);
+    } else {
+        const auto hk = SearchHotkey();
+        Write(panel.summary, FormatHotkey(hk.modifiers, hk.vk) + L" · " + browserLabel);
+    }
 }
 
 void UpdateHotkeyButtons() {
@@ -861,22 +1387,31 @@ void PopulateBrowsers() {
     if (!list || panel.page != Page::SearchSettings) return;
     panel.browsers = InstalledBrowsers(SearchBrowser(), SearchBrowserName());
     panel.listRows.clear();
+    panel.rowAnims.clear();
     panel.hoverRow = -1;
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     int activeIdx = 0;
     for (size_t i = 0; i < panel.browsers.size(); ++i) {
         const auto& b = panel.browsers[i];
         if (b.selected) activeIdx = static_cast<int>(i);
-        const std::wstring detail = b.selected ? L"Active" : b.path.empty() ? L"" : L"App";
-        panel.listRows.push_back({ b.name, detail, static_cast<wchar_t>(b.path.empty() ? 0xE774 : 0xE71D), b.selected, false });
-        const std::wstring label = b.name + (detail.empty() ? L"" : L"  ·  " + detail);
+        const std::wstring detail = b.path.empty() ? L"Follows Windows default browser" : b.path;
+        panel.listRows.push_back({
+            b.name,
+            detail,
+            b.selected ? L"Active" : L"",
+            static_cast<wchar_t>(b.path.empty() ? 0xE774 : 0xE71D),
+            b.selected,
+            false,
+            b.selected ? 2 : 1
+        });
+        const std::wstring label = b.name + (b.selected ? L"  ·  Active" : L"");
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
     }
     panel.emptyText = L"No browsers found.";
     SendMessageW(list, LB_SETCURSEL, activeIdx, 0);
     InvalidateRect(list, nullptr, FALSE);
     const std::wstring fb = SearchFallback();
-    Write(Item(FallbackEngine), fb == L"yt" ? L"Web: YouTube" : fb == L"ddg" ? L"Web: DDG" : L"Web: Google");
+    Write(Item(FallbackEngine), fb == L"yt" ? L"YouTube" : fb == L"ddg" ? L"DDG" : L"Google");
     UpdateSearchHeader();
     UpdateSelection();
 }
@@ -907,7 +1442,6 @@ void RunSearchActionTarget(const std::wstring& target) {
     else if (target == L"notch:bluetooth") SetupPage(Page::Bluetooth);
     else if (target == L"notch:sound") SetupPage(Page::Sound);
     else if (target == L"notch:display") SetupPage(Page::Display);
-    else if (target == L"notch:apps" || target == L"notch:endsafe") SetupPage(Page::Apps);
     else if (target == L"notch:searchsettings") SetupPage(Page::SearchSettings);
     else if (target == L"notch:notch") SetupPage(Page::Notch);
     else if (target == L"notch:timer") ilha::OpenQuickTimer();
@@ -942,7 +1476,7 @@ void ExecuteSelectedTerminal() {
     if (index < 0 || static_cast<size_t>(index) >= panel.searchItems.size()) return;
     const std::wstring folder = FolderForSearchItem(panel.searchItems[index]);
     if (folder.empty()) {
-        Status(L"Select a folder or file to open in Terminal.");
+        Status(L"Select a folder or file for Terminal.");
         return;
     }
     std::wstring err;
@@ -1002,12 +1536,12 @@ void RefreshDevices(bool scan, std::wstring after = {}, bool quiet = false) {
                     Write(panel.percent, std::to_wstring(*level) + L"%");
                 }
                 if (!level) {
-                    Write(panel.percent, L"");
-                    Write(panel.summary, L"Brightness is unavailable on this display.");
+                    Write(panel.percent, L"—");
+                    Write(panel.summary, L"Brightness is unavailable on this display");
                     Status(L"External monitors may require DDC/CI enabled.");
                 } else {
                     Write(panel.summary, L"Built-in or primary display");
-                    Status(L"");
+                    Status(L"Drag the slider to adjust screen brightness.");
                 }
             };
         });
@@ -1025,7 +1559,7 @@ void FlushBrightness(bool force) {
         return [current] {
             if (current) {
                 panel.brightness = current;
-                Status(L"");
+                Status(L"Drag the slider to adjust screen brightness.");
             } else {
                 Status(L"Windows could not change the brightness.");
             }
@@ -1041,13 +1575,14 @@ void FlushBrightness(bool force) {
 
 void RefreshAudio(bool forceOutputs = false) {
     panel.audio = AudioState();
-    Write(panel.summary, panel.audio.available ? panel.audio.output : L"No audio output is available.");
+    Write(panel.summary, panel.audio.available ? panel.audio.output : L"No audio output available");
     if (GetCapture() != Item(Level)) SetSliderPosition(static_cast<int>(panel.audio.volume * 100 + .5f));
     const int pct = static_cast<int>(panel.audio.volume * 100 + .5f);
-    Write(panel.percent, panel.audio.available ? std::to_wstring(pct) + L"%" : L"");
-    Write(Item(Mute), panel.audio.muted ? L"Unmute" : L"Mute");
+    Write(panel.percent, panel.audio.available ? std::to_wstring(pct) + L"%" : L"—");
+    Write(Item(Mute), panel.audio.muted ? L"Muted" : L"Mute");
     Enable(Mute, panel.audio.available);
     Enable(Level, panel.audio.available);
+    if (HWND mute = Item(Mute)) InvalidateRect(mute, nullptr, FALSE);
     if (forceOutputs || panel.audio.output != panel.lastOutputName) {
         panel.lastOutputName = panel.audio.output;
         PopulateOutputs();
@@ -1065,21 +1600,22 @@ void ClearField() {
 
 void InvalidatePromptFrame() {
     RECT box = panel.page == Page::Search
-        ? RECT{ Px(10), Px(51), Px(panel.panelW - 10), Px(83) }
-        : RECT{ Px(10), Px(72), Px(338), Px(106) };
+        ? RECT{ Px(14), Px(SearchFieldTop - 2), Px(panel.panelW - 14), Px(SearchFieldTop + SearchFieldHeight + 2) }
+        : RECT{ Px(26), Px(94), Px(PanelWidth - 26), Px(132) };
     InvalidateRect(panel.window, &box, FALSE);
 }
 
 void ShowPageControls(bool show) {
     const int mode = show ? SW_SHOWNA : SW_HIDE;
-    for (Control id : { Devices, Primary, KillSafe, Settings, Refresh, RadioToggle, FilterAll, FilterOpen, FilterBg })
+    for (Control id : { Devices, Primary, Settings, Refresh, RadioToggle, HotspotToggle })
         if (HWND window = Item(id)) ShowWindow(window, mode);
+    for (auto label : panel.sectionLabels) ShowWindow(label, mode);
 }
 
 void ClosePrompt() {
     ClearField();
     panel.remember = false;
-    panel.confirmKillSafe = false;
+    panel.promptHasInput = false;
     for (Control id : { Password, Remember, Submit, Cancel })
         if (HWND window = Item(id)) {
             DestroyWindow(window);
@@ -1092,9 +1628,6 @@ void ClosePrompt() {
         ShowPageControls(true);
         UpdateRadio();
         UpdateSelection();
-    } else if (panel.page == Page::Apps) {
-        ShowPageControls(true);
-        PopulateApps();
     }
     ilha::TouchQuickControls();
 }
@@ -1102,20 +1635,21 @@ void ClosePrompt() {
 void OpenPrompt(const std::wstring& message, bool input, bool remember, const wchar_t* submit) {
     ShowPageControls(false);
     panel.promptVisible = true;
+    panel.promptHasInput = input;
     panel.remember = false;
     Write(panel.summary, message);
     if (input) {
         HWND field = Add(WC_EDITW, L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-                         Password, 22, 80, 304, 18);
+                         Password, 38, 104, CardWidth - 44, 18);
         SendMessageW(field, EM_SETLIMITTEXT, remember ? 64 : 16, 0);
         SetFocus(field);
     }
-    if (remember) Button(Remember, L"Remember network", 12, 114, 180, 26);
-    const int actionY = input ? 152 : 96;
-    Button(Submit, submit, 12, actionY, 120);
-    Button(Cancel, L"Cancel", 140, actionY, 92);
+    if (remember) Button(Remember, L"Remember this network", 28, 142, 210, 28);
+    const int actionY = input ? 184 : 108;
+    Button(Submit, submit, 28, actionY, 118, 30);
+    Button(Cancel, L"Cancel", 154, actionY, 96, 30);
     if (!input) if (HWND cancel = Item(Cancel)) SetFocus(cancel);
-    InvalidateRect(panel.window, nullptr, TRUE);
+    InvalidateRect(panel.window, nullptr, HighContrast());
 }
 
 void ConnectTo(Network row, std::shared_ptr<Secret> secret, bool remember) {
@@ -1164,26 +1698,6 @@ void SelectDevice() {
             : L"Web searches & links will open in " + opt.name + L".");
         return;
     }
-    if (panel.page == Page::Apps && static_cast<size_t>(index) < panel.filteredApps.size()) {
-        auto app = panel.filteredApps[index];
-        if (!app.killable) { Status(L"Windows requires administrator permission to end " + app.name + L"."); return; }
-        Status(L"Ending " + app.name + L"…");
-        if (Start([app = std::move(app)](const auto&) -> Completion {
-            auto r = EndApp(app);
-            std::wstring msg;
-            if (r.promptSkipped && !r.closed && !r.terminated)
-                msg = app.name + L" asked to save changes — left open.";
-            else if (r.denied && !r.closed && !r.terminated)
-                msg = L"Windows denied access to end " + app.name + L".";
-            else
-                msg = L"Ended " + app.name + (r.freedMb ? L" (~" + std::to_wstring(r.freedMb) + L" MB)." : L".");
-            return [msg = std::move(msg)] { RefreshApps(msg); };
-        })) {
-            UpdateSelection();
-            Enable(KillSafe, false);
-        }
-        return;
-    }
     if (panel.page == Page::Wifi && static_cast<size_t>(index) < panel.wifi.rows.size()) {
         const auto row = panel.wifi.rows[index];
         if (row.connected) return;
@@ -1192,7 +1706,7 @@ void SelectDevice() {
         } else if (row.profile.empty() && row.personal) {
             panel.network = row;
             OpenPrompt(L"Password for " + row.name, true, true, L"Connect");
-            Status(L"");
+            Status(L"Enter the Wi-Fi security key to connect.");
         } else {
             ConnectTo(row, std::make_shared<Secret>(), false);
         }
@@ -1239,25 +1753,6 @@ void SubmitPrompt() {
         pairing->accepted = true;
         ClosePrompt();
         Status(L"Complete the Windows pairing confirmation if shown.");
-    } else if (panel.confirmKillSafe) {
-        auto snapshot = panel.apps;
-        ClosePrompt();
-        Status(L"Ending safe tasks…");
-        if (Start([snapshot = std::move(snapshot)](const auto&) -> Completion {
-            auto r = EndSafeApps(snapshot);
-            const int ended = r.closed + r.terminated;
-            std::wstring msg = ended
-                ? L"Ended " + std::to_wstring(ended) + L" task" + (ended == 1 ? L"" : L"s") +
-                  (r.freedMb ? L" (~" + std::to_wstring(r.freedMb) + L" MB)" : L"")
-                : L"No safe tasks were ended";
-            if (r.promptSkipped)
-                msg += L" · " + std::to_wstring(r.promptSkipped) + L" kept (save prompt)";
-            msg += L".";
-            return [msg = std::move(msg)] { RefreshApps(msg); };
-        })) {
-            UpdateSelection();
-            Enable(KillSafe, false);
-        }
     }
 }
 
@@ -1269,26 +1764,30 @@ void CancelPrompt() {
         panel.pairing.reset();
     }
     ClosePrompt();
-    if (panel.page == Page::Apps) PopulateApps();
-    else Populate();
+    Populate();
     Status(L"Canceled.");
 }
 
 void SetupPage(Page page) {
+    FinishLayoutDrag();
     CancelJob();
     ClearField();
     for (HWND child : panel.controls) DestroyWindow(child);
     panel.controls.clear();
+    panel.sectionLabels.clear();
     panel.percent = nullptr;
     panel.network.reset();
     panel.promptVisible = false;
+    panel.promptHasInput = false;
     panel.remember = false;
     panel.refresh = false;
     panel.wifiFollowUpScan = false;
-    panel.confirmKillSafe = false;
     panel.capturingHotkey = false;
-    panel.appFilter = AppFilter::All;
     panel.hoverRow = -1;
+    panel.controlAnims.clear();
+    panel.rowAnims.clear();
+    panel.clipRgnRect = {};
+    panel.clipRgnArc = -1;
     panel.searchLayoutW = 0;
     panel.searchLayoutH = 0;
     panel.searchDirtyAt = 0;
@@ -1298,8 +1797,6 @@ void SetupPage(Page page) {
     panel.wifi = {};
     panel.bluetooth.clear();
     panel.outputs.clear();
-    panel.apps.clear();
-    panel.filteredApps.clear();
     panel.searchItems.clear();
     panel.fileItems.clear();
     panel.browsers.clear();
@@ -1309,48 +1806,56 @@ void SetupPage(Page page) {
     panel.emptyText.clear();
     panel.lastOutputName.clear();
     panel.page = page;
+    const bool overview = page == Page::Overview;
+    if (overview) BuildOverviewGroups();
     if (page != Page::Search) {
-        const bool resized = panel.panelW != PanelWidth || panel.panelH != PanelHeight;
-        panel.panelW = PanelWidth;
-        panel.panelH = PanelHeight;
+        const auto size = PageDimensions(page);
+        const bool resized = panel.panelW != size.width || panel.panelH != size.height;
+        panel.panelW = size.width;
+        panel.panelH = size.height;
         if (resized && panel.active) ilha::ResizeQuickControls();
     }
     const wchar_t* title = L"Quick Controls";
+    int titleWidth = panel.panelW - 68;
     switch (page) {
-    case Page::Wifi: title = L"Wi-Fi"; break;
-    case Page::Bluetooth: title = L"Bluetooth"; break;
-    case Page::Sound: title = L"Sound"; break;
-    case Page::Display: title = L"Display"; break;
-    case Page::Notch: title = L"Notch"; break;
-    case Page::Apps: title = L"Running apps"; break;
-    case Page::Search: title = L"Search"; break;
-    case Page::SearchSettings: title = L"Search settings"; break;
+    case Page::Wifi: title = L"Wi-Fi"; titleWidth = 214; break;
+    case Page::Bluetooth: title = L"Bluetooth"; titleWidth = 214; break;
+    case Page::Sound: title = L"Sound"; titleWidth = 208; break;
+    case Page::Display: title = L"Display"; titleWidth = 208; break;
+    case Page::Notch: title = L"Notch"; titleWidth = 304; break;
+    case Page::Search: title = L"Search"; titleWidth = 158; break;
+    case Page::SearchSettings: title = L"Search settings"; titleWidth = 304; break;
+    case Page::Layout: title = L"Customize buttons"; titleWidth = 214; break;
     default: break;
     }
-    if (page != Page::Overview) Button(Back, L"‹ Back", 12, 8, 66, 26);
-    panel.title = Add(WC_STATICW, title, SS_NOPREFIX, 0, page == Page::Overview ? 12 : 88, 10, 244, 24);
-    SendMessageW(panel.title, WM_SETFONT, reinterpret_cast<WPARAM>(panel.heading), TRUE);
-    panel.summary = Add(WC_STATICW, L"", SS_NOPREFIX | SS_ENDELLIPSIS, 0, 12, 36, 324, 16);
-    SendMessageW(panel.summary, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
-    panel.status = Add(WC_STATICW, L"", SS_NOPREFIX | SS_ENDELLIPSIS, StatusText, 12, 225, 324, 18);
-    SendMessageW(panel.status, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
+    if (!overview) Button(Back, L"Back", PageGutter, 12, 28, 28);
+    panel.title = overview ? nullptr : Add(WC_STATICW, title, SS_NOPREFIX | SS_ENDELLIPSIS, 0, 52, 8, titleWidth, 22);
+    if (panel.title) SendMessageW(panel.title, WM_SETFONT, reinterpret_cast<WPARAM>(panel.heading), TRUE);
+    panel.summary = overview ? nullptr
+        : Add(WC_STATICW, L"",
+              SS_NOPREFIX | SS_ENDELLIPSIS, 0, 52, 29, titleWidth, 16);
+    if (panel.summary) SendMessageW(panel.summary, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
+    panel.status = Add(WC_STATICW, L"", SS_NOPREFIX | SS_ENDELLIPSIS, StatusText,
+                       overview ? 12 : PageGutter, panel.panelH - 22,
+                       panel.panelW - (overview ? 58 : 2 * PageGutter), 16);
+    if (panel.status) SendMessageW(panel.status, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
+
     switch (page) {
     case Page::Overview:
         panel.searchDirectMode = false;
-        Button(SearchTab, L"Search apps, files, or 'query yt'…", 12, 40, 324, 26);
-        Button(WifiTab, L"Wi-Fi", 12, 72, 104, 30);
-        Button(BluetoothTab, L"Bluetooth", 122, 72, 104, 30);
-        Button(HotspotToggle, L"Hotspot", 232, 72, 104, 30);
-        Button(SoundTab, L"Sound", 12, 108, 158, 30);
-        Button(DisplayTab, L"Display", 178, 108, 158, 30);
-        Button(NotchTab, L"Notch", 12, 144, 76, 27);
-        Button(Timer, L"Timer", 94, 144, 76, 27);
-        Button(Shelf, L"Shelf", 176, 144, 78, 27);
-        Button(AppsTab, L"Apps", 260, 144, 76, 27);
-        Button(Prev, L"Previous", 12, 179, 82, 27);
-        Button(Play, L"Play", 100, 179, 72, 27);
-        Button(Next, L"Next", 178, 179, 70, 27);
-        Button(Lyrics, shell::Setting(L"lyrics", L"1") == L"0" ? L"Lyrics off" : L"Lyrics on", 254, 179, 82, 27);
+        for (const auto& group : panel.overviewGroups) {
+            const int count = group.Count();
+            for (int index = 0; index < count; ++index) {
+                const auto& action = group.actions[index];
+                const auto* name = action.id == Lyrics
+                    ? (shell::Setting(L"lyrics", L"1") == L"0" ? L"Lyrics off" : L"Lyrics on") : action.name;
+                const int left = group.width * index / count;
+                const int right = group.width * (index + 1) / count;
+                Button(action.id, name, group.x + left, group.y, right - left, group.height);
+            }
+        }
+        Button(Customize, L"Customize header and Quick Controls", 202, panel.panelH - 26, 30, 24);
+        Status(L"Quick Controls");
         UpdateHotspotButton();
         if (!Busy()) {
             Start([](const auto&) -> Completion {
@@ -1363,26 +1868,46 @@ void SetupPage(Page page) {
             });
         }
         break;
+    case Page::Layout: {
+        Button(ResetLayout, L"Reset", 274, 13, 82, 26);
+        const std::wstring headerLabel = L"Notch header · " + std::to_wstring(Layout().header.size()) +
+            L" of " + std::to_wstring(ButtonLayout::MaxHeader) + L" slots";
+        SectionLabel(headerLabel.c_str(), 18, 60, 336);
+        SectionLabel(L"Quick Controls grid", 18, 138, 336);
+        auto addActions = [&](const auto& actions, int top) {
+            for (std::size_t i = 0; i < actions.size(); ++i) {
+                const auto action = actions[i];
+                Button(static_cast<Control>(LayoutFirst + static_cast<int>(action)), Info(action).name,
+                    LayoutX + static_cast<int>(i % GridColumns) * LayoutColumn,
+                    top + static_cast<int>(i / GridColumns) * LayoutRow, LayoutColumn - 4, LayoutRow - 4);
+            }
+        };
+        addActions(Layout().header, HeaderY);
+        addActions(Layout().controls, ControlsY);
+        Status(L"Drag icons between sections or use Ctrl + arrow keys.");
+        break;
+    }
     case Page::Wifi:
     case Page::Bluetooth: {
+        Button(Refresh, L"Refresh", 274, 13, 82, 26);
         if (page == Page::Wifi) {
-            Button(RadioToggle, L"Wi-Fi", 12, 60, 96, 26);
-            Button(HotspotToggle, L"Hotspot", 114, 60, 126, 26);
-            Button(Refresh, L"Refresh", 246, 60, 90, 26);
+            Button(RadioToggle, L"Wi-Fi", PageGutter, 62, 166, 52);
+            Button(HotspotToggle, L"Hotspot", 190, 62, 166, 52);
             UpdateHotspotButton();
+            SectionLabel(L"Nearby networks", 18, 122, 336);
         } else {
-            Button(RadioToggle, L"Bluetooth", 12, 60, 120, 26);
-            Button(Refresh, L"Refresh", 248, 60, 88, 26);
+            Button(RadioToggle, L"Bluetooth", PageGutter, 62, CardWidth, 52);
+            SectionLabel(L"Devices", 18, 122, 336);
         }
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            Devices, 16, 96, 316, 84);
+            Devices, 20, 144, CardWidth - 8, 105);
         if (list) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, page == Page::Wifi ? L"Connect" : L"Pair device", 12, 190, 142, 26);
-        Button(Settings, L"Windows settings", 194, 190, 142, 26);
+        Button(Primary, page == Page::Wifi ? L"Connect" : L"Pair device", PageGutter, 264, 174, 30);
+        Button(Settings, L"Windows settings", 216, 264, 140, 30);
         UpdateRadio();
         UpdateSelection();
         if (page == Page::Wifi) {
@@ -1394,18 +1919,18 @@ void SetupPage(Page page) {
         break;
     }
     case Page::Sound: {
-        Add(WC_STATICW, L"Volume", SS_NOPREFIX, -1, 12, 60, 220, 16);
-        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 276, 60, 60, 16);
-        SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
-        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 4, 76, 340, 28)) {
+        Button(Settings, L"Settings", 268, 13, 88, 26);
+        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 196, 71, 70, 18);
+        if (panel.percent) SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.percentFont ? panel.percentFont : panel.font), TRUE);
+        Button(Mute, L"Mute", 274, 68, 70, 24);
+        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 102, 300, 30)) {
             SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SetWindowSubclass(slider, SliderProc, 1, 0);
         }
-        Button(Mute, L"Mute", 12, 108, 130, 26);
-        Button(Settings, L"Sound settings", 194, 108, 142, 26);
+        SectionLabel(L"Output devices", 18, 151, 336);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            Devices, 16, 143, 316, 75);
+            Devices, 20, 174, CardWidth - 8, 105);
         if (list) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
@@ -1415,72 +1940,54 @@ void SetupPage(Page page) {
         break;
     }
     case Page::Display: {
-        Add(WC_STATICW, L"Brightness", SS_NOPREFIX, -1, 12, 66, 220, 18);
-        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 276, 66, 60, 18);
-        SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
-        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 4, 86, 340, 30)) {
+        Button(Settings, L"Settings", 268, 13, 88, 26);
+        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 274, 73, 70, 18);
+        if (panel.percent) SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.percentFont ? panel.percentFont : panel.font), TRUE);
+        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 103, 300, 30)) {
             SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SetWindowSubclass(slider, SliderProc, 1, 0);
             if (panel.brightness) {
                 SetSliderPosition(*panel.brightness);
                 Write(panel.percent, std::to_wstring(*panel.brightness) + L"%");
                 Write(panel.summary, L"Built-in or primary display");
+                Status(L"Drag the slider to adjust screen brightness.");
             } else {
                 EnableWindow(slider, FALSE);
                 Write(panel.summary, L"Checking display brightness…");
             }
         }
-        Button(Settings, L"Display settings", 194, 132, 142, 28);
         RefreshDevices(false);
         break;
     }
-    case Page::Notch:
-        {
-            auto style = shell::Setting(L"ilha_estilo", L"notch");
-            panel.activeStyle = style == L"ilha" ? StylePill : style == L"notificacao" ? StyleActivity : StyleNotch;
-        }
-        Button(StyleNotch, L"Notch", 12, 50, 104);
-        Button(StylePill, L"Pill", 122, 50, 104);
-        Button(StyleActivity, L"Activity only", 232, 50, 104);
-        Button(Themes, L"Theme", 12, 98, 158, 34);
-        Button(AutoHide, L"Auto-hide", 178, 98, 158, 34);
-        Button(SearchSettingsBtn, L"Search & Browser Settings", 12, 146, 324, 30);
+    case Page::Notch: {
+        const auto style = shell::Setting(L"ilha_estilo", L"notch");
+        panel.activeStyle = style == L"ilha" ? StylePill : style == L"notificacao" ? StyleActivity : StyleNotch;
+        UpdateNotchHeader();
+        SectionLabel(L"Island shape", 18, 60, 336);
+        Button(StyleNotch, L"Notch", 20, 82, 106, 34);
+        Button(StylePill, L"Pill", 130, 82, 106, 34);
+        Button(StyleActivity, L"Activity only", 240, 82, 112, 34);
+        SectionLabel(L"Preferences", 18, 128, 336);
+        Button(Themes, L"Theme", 20, 152, 332, 38);
+        Button(AutoHide, L"Auto-hide", 20, 193, 332, 38);
+        Button(SearchSettingsBtn, L"Search & browser", 20, 234, 332, 38);
         Status(L"Ctrl+Alt+N hides or shows the notch.");
-        break;
-    case Page::Apps: {
-        Button(FilterAll, L"All", 12, 58, 56, 24);
-        Button(FilterOpen, L"Windows", 74, 58, 76, 24);
-        Button(FilterBg, L"Background", 156, 58, 92, 24);
-        Button(Refresh, L"Refresh", 260, 58, 76, 24);
-        HWND list = Add(WC_LISTBOXW, L"",
-            WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            Devices, 16, 93, 316, 84);
-        if (list) {
-            SetWindowSubclass(list, ListProc, 1, 0);
-            if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
-        }
-        Button(Primary, L"End task", 12, 190, 96, 26);
-        Button(KillSafe, L"End safe", 114, 190, 114, 26);
-        Button(Settings, L"Task Manager", 234, 190, 102, 26);
-        Enable(Primary, false);
-        Enable(KillSafe, false);
-        RefreshApps();
         break;
     }
     case Page::Search: {
-        HWND edit = Add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, SearchBox, 22, 58, 304, 18);
+        Button(SearchBrowserBtn, L"Default", 218, 13, 100, 26);
+        Button(Settings, L"Settings", 324, 13, 88, 26);
+        HWND edit = Add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, SearchBox, 53, SearchFieldTop + 10, SearchWidth - 79, 18);
         if (edit) SetWindowSubclass(edit, SearchEditProc, 1, 0);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            Devices, 16, 89, 316, 84);
+            Devices, 20, SearchListTop + 5, SearchWidth - 40, SearchRowHeight * SearchMaxRows);
         if (list) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, L"Open", 12, 187, 78, 26);
-        Button(OpenTerminal, L"Terminal", 96, 187, 96, 26);
-        Button(SearchBrowserBtn, L"App: Default", 198, 187, 122, 26);
-        Button(Settings, L"Settings", 326, 187, 82, 26);
+        Button(Primary, L"Open", PageGutter, SearchListTop + SearchRowHeight * SearchMaxRows + 18, 84, 30);
+        Button(OpenTerminal, L"Open in terminal", 106, SearchListTop + SearchRowHeight * SearchMaxRows + 18, 104, 30);
         WarmSearchCache();
         UpdateSearchHeader();
         RefreshSearchList(true);
@@ -1493,26 +2000,38 @@ void SetupPage(Page page) {
         break;
     }
     case Page::SearchSettings: {
-        Button(HotkeyPreset1, L"Alt+Space", 12, 56, 88, 24);
-        Button(HotkeyPreset2, L"Ctrl+Alt+Space", 106, 56, 122, 24);
-        Button(HotkeyCapture, L"Custom…", 234, 56, 102, 24);
+        SectionLabel(L"Global shortcut", 18, 60, 336);
+        Button(HotkeyPreset1, L"Alt+Space", 20, 82, 98, 32);
+        Button(HotkeyPreset2, L"Ctrl+Alt+Space", 122, 82, 130, 32);
+        Button(HotkeyCapture, L"Custom shortcut", 256, 82, 96, 32);
+        SectionLabel(L"Open web links with", 18, 126, 336);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            Devices, 16, 91, 316, 84);
+            Devices, 20, 148, CardWidth - 8, 96);
         if (list) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, L"Use app", 12, 187, 98, 26);
-        Button(BrowseBrowser, L"Choose .exe…", 116, 187, 114, 26);
-        Button(FallbackEngine, L"Web: Google", 236, 187, 100, 26);
+        Button(Primary, L"Use app", PageGutter, 256, 94, 30);
+        Button(BrowseBrowser, L"Browse .exe…", 116, 256, 126, 30);
+        Button(FallbackEngine, L"Google", 248, 256, 108, 30);
         UpdateHotkeyButtons();
         PopulateBrowsers();
-        Status(L"Shortcuts: yt, gpt, opus (Claude), g, gh, ddg, w, maps, r");
+        Status(L"Shortcuts: yt, gpt, opus, g, gh, ddg, w, maps, r");
         break;
     }
     }
-    InvalidateRect(panel.window, nullptr, TRUE);
+    if (panel.active && !panel.suppressPageFade && !anim::reduceMotion) {
+        panel.pageFadeStart = anim::Now();
+        panel.pageAlphaFactor = 0.08f;
+        SyncAlpha();
+        StartAnimClock();
+    } else {
+        panel.pageFadeStart = 0;
+        panel.pageAlphaFactor = 1.f;
+        SyncAlpha();
+    }
+    InvalidateRect(panel.window, nullptr, HighContrast());
 }
 
 void RequestRadio() {
@@ -1558,6 +2077,84 @@ void ToggleHotspot() {
     }
 }
 
+void FinishLayoutDrag() {
+    if (!panel.drag) return;
+    panel.drag.reset();
+    if (HWND captured = GetCapture(); captured && IsChild(panel.window, captured)) ReleaseCapture();
+    RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void ApplyLayout(ButtonLayout layout, std::optional<Action> focus = {}) {
+    if (!SaveButtonLayout(layout.Save())) {
+        Status(L"Couldn’t save the button layout.");
+        return;
+    }
+    Layout() = std::move(layout);
+    SetupPage(Page::Layout);
+    ilha::ResizeQuickControls();
+    if (focus) {
+        if (HWND button = Item(static_cast<Control>(LayoutFirst + static_cast<int>(*focus))))
+            SetFocus(button);
+    }
+}
+
+void MoveLayoutAction(Action action, bool header, std::size_t index) {
+    auto layout = Layout();
+    if (layout.Move(action, header, index)) ApplyLayout(std::move(layout), action);
+}
+
+std::optional<LayoutDrop> LayoutTarget(Action action, POINT point) {
+    const float x = Dip(point.x), y = Dip(point.y);
+    if (x < LayoutX - 6 || x > LayoutX + LayoutColumn * GridColumns + 4) return {};
+    const bool header = y >= HeaderY - 6 && y < HeaderY + LayoutRow;
+    if (!header && (y < ControlsY - 6 || y >= ControlsY + LayoutControlRows() * LayoutRow)) return {};
+    const auto& actions = header ? Layout().header : Layout().controls;
+    const int row = header ? 0 : std::max(0, static_cast<int>((y - ControlsY) / LayoutRow));
+    const auto column = std::clamp(static_cast<int>((x - LayoutX + LayoutColumn / 2) / LayoutColumn),
+                                   0, static_cast<int>(GridColumns));
+    const bool alreadyInHeader = std::find(actions.begin(), actions.end(), action) != actions.end();
+    return LayoutDrop{ header, std::min(actions.size(), row * GridColumns + column),
+        !header || alreadyInHeader || actions.size() < ButtonLayout::MaxHeader };
+}
+
+bool LayoutPointer(HWND button, UINT message, LPARAM l) {
+    const int index = GetDlgCtrlID(button) - LayoutFirst;
+    if (index < 0 || static_cast<std::size_t>(index) >= Actions.size()) return false;
+    const auto action = static_cast<Action>(index);
+    if (message == WM_LBUTTONDOWN) {
+        POINT point{ GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        MapWindowPoints(button, panel.window, &point, 1);
+        SetFocus(button);
+        panel.drag = LayoutDrag{ action, point };
+        SetCapture(button);
+        return true;
+    }
+    if (!panel.drag || panel.drag->action != action) return false;
+    if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) {
+        FinishLayoutDrag();
+        return true;
+    }
+    if (message != WM_MOUSEMOVE && message != WM_LBUTTONUP) return false;
+    POINT point{ GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+    MapWindowPoints(button, panel.window, &point, 1);
+    if (std::abs(point.x - panel.drag->origin.x) >= Px(4) || std::abs(point.y - panel.drag->origin.y) >= Px(4))
+        panel.drag->moving = true;
+    if (message == WM_LBUTTONUP) {
+        const auto target = panel.drag->moving ? LayoutTarget(action, point) : std::nullopt;
+        FinishLayoutDrag();
+        if (target && target->allowed) MoveLayoutAction(action, target->header, target->index);
+        else if (target) Status(L"The header holds up to six movable buttons.");
+        return true;
+    }
+    if (panel.drag->moving) {
+        panel.drag->drop = LayoutTarget(action, point);
+        SetCursor(LoadCursorW(nullptr, panel.drag->drop && panel.drag->drop->allowed ? IDC_SIZEALL : IDC_NO));
+        if (panel.tooltip) SendMessageW(panel.tooltip, TTM_POP, 0, 0);
+        RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+    return true;
+}
+
 void Tick() {
     if (panel.radioAccess && panel.radioAccess.Status() != winrt::Windows::Foundation::AsyncStatus::Started) {
         bool allowed = false;
@@ -1582,8 +2179,7 @@ void Tick() {
         if (panel.active && !canceled) complete();
         if (panel.active && panel.refresh && !Busy()) {
             panel.refresh = false;
-            if (panel.page == Page::Apps) RefreshApps();
-            else RefreshDevices(true);
+            RefreshDevices(true);
         } else if (panel.active && !Busy() && panel.page == Page::Wifi && panel.wifiFollowUpScan) {
             panel.wifiFollowUpScan = false;
             RefreshDevices(true, {}, true);
@@ -1612,10 +2208,14 @@ void Tick() {
         }
     }
     if (panel.page == Page::Overview) {
+        if (panel.toggleHotspotPending && !Busy()) {
+            panel.toggleHotspotPending = false;
+            ToggleHotspot();
+        }
         for (Control id : { Prev, Play, Next }) Enable(id, ilha::MediaAvailable());
         Write(Item(Play), ilha::MediaPlaying() ? L"Pause" : L"Play");
         if (GetTickCount64() >= panel.statusHoldUntil)
-            Status(ilha::MediaAvailable() ? L"" : L"No media playing");
+            Status(ilha::MediaAvailable() ? L"Quick Controls" : L"No media playing");
     } else if (panel.page == Page::Sound) {
         RefreshAudio();
     } else if (panel.page == Page::Display && panel.pendingBrightness && !Busy()) {
@@ -1645,6 +2245,7 @@ void ChangeLevel(WPARAM w, HWND slider) {
 void Command(int id, int notify) {
     if ((id == Password || id == SearchBox) && (notify == EN_SETFOCUS || notify == EN_KILLFOCUS)) {
         InvalidatePromptFrame();
+        if (HWND edit = Item(static_cast<Control>(id))) InvalidateRect(edit, nullptr, FALSE);
         return;
     }
     if (id == SearchBox && notify == EN_CHANGE && panel.page == Page::Search) {
@@ -1671,17 +2272,21 @@ void Command(int id, int notify) {
     }
     switch (id) {
     case Back: SetupPage(panel.page == Page::SearchSettings ? Page::Search : Page::Overview); break;
+    case Customize: SetupPage(Page::Layout); break;
+    case ResetLayout: ApplyLayout(ButtonLayout::Defaults()); break;
     case WifiTab: SetupPage(Page::Wifi); break;
     case BluetoothTab: SetupPage(Page::Bluetooth); break;
     case SoundTab: SetupPage(Page::Sound); break;
     case DisplayTab: SetupPage(Page::Display); break;
     case NotchTab: SetupPage(Page::Notch); break;
-    case AppsTab: SetupPage(Page::Apps); break;
     case SearchTab: SetupPage(Page::Search); break;
     case SearchSettingsBtn:
     case SearchBrowserBtn: SetupPage(Page::SearchSettings); break;
     case Timer: ilha::OpenQuickTimer(); break;
     case Shelf: ilha::OpenQuickShelf(); break;
+    case HomeShortcut: ilha::OpenQuickHome(); break;
+    case ClipboardShortcut: ilha::OpenQuickClipboard(); break;
+    case SystemShortcut: ilha::OpenQuickSystem(); break;
     case Prev: ilha::QuickPlayback(3); break;
     case Play: ilha::QuickPlayback(1); break;
     case Next: ilha::QuickPlayback(2); break;
@@ -1689,20 +2294,9 @@ void Command(int id, int notify) {
         ToggleLyrics();
         Write(Item(Lyrics), shell::Setting(L"lyrics", L"1") == L"0" ? L"Lyrics off" : L"Lyrics on");
         break;
-    case FilterAll:
-    case FilterOpen:
-    case FilterBg:
-        panel.appFilter = id == FilterOpen ? AppFilter::Open : id == FilterBg ? AppFilter::Background : AppFilter::All;
-        for (Control chip : { FilterAll, FilterOpen, FilterBg })
-            if (HWND button = Item(chip)) InvalidateRect(button, nullptr, FALSE);
-        PopulateApps();
-        break;
     case RadioToggle: RequestRadio(); break;
     case HotspotToggle: ToggleHotspot(); break;
-    case Refresh:
-        if (panel.page == Page::Apps) RefreshApps();
-        else RefreshDevices(true);
-        break;
+    case Refresh: RefreshDevices(true); break;
     case Devices:
         if (panel.page == Page::Sound || panel.page == Page::SearchSettings) {
             if (notify == LBN_SELCHANGE || notify == LBN_DBLCLK) SelectDevice();
@@ -1713,26 +2307,12 @@ void Command(int id, int notify) {
         break;
     case Primary: SelectDevice(); break;
     case OpenTerminal: ExecuteSelectedTerminal(); break;
-    case KillSafe: {
-        if (panel.page != Page::Apps || Busy()) break;
-        int safeCount = 0;
-        size_t safeMb = 0;
-        for (const auto& app : panel.apps)
-            if (app.safeToKill) { ++safeCount; safeMb += app.memoryMb; }
-        if (!safeCount) { Status(L"No safe killable background or app tasks found."); break; }
-        panel.confirmKillSafe = true;
-        OpenPrompt(L"End " + std::to_wstring(safeCount) + L" safe tasks (~" + std::to_wstring(safeMb) + L" MB)?",
-                   false, false, L"End safe");
-        Status(L"Keeps Windows, terminals, editors, and drivers running.");
-        break;
-    }
     case Settings:
         switch (panel.page) {
         case Page::Wifi: OpenSettings(L"ms-settings:network-wifi"); break;
         case Page::Bluetooth: OpenSettings(L"ms-settings:bluetooth"); break;
         case Page::Sound: OpenSettings(L"ms-settings:sound"); break;
         case Page::Display: OpenSettings(L"ms-settings:display"); break;
-        case Page::Apps: OpenSettings(L"taskmgr.exe"); break;
         case Page::Search: SetupPage(Page::SearchSettings); break;
         default: break;
         }
@@ -1763,8 +2343,8 @@ void Command(int id, int notify) {
         const std::wstring cur = SearchFallback();
         const wchar_t* next = cur == L"g" ? L"yt" : cur == L"yt" ? L"ddg" : L"g";
         SetSearchFallback(next);
-        Write(Item(FallbackEngine), next == std::wstring_view(L"yt") ? L"Web: YouTube"
-            : next == std::wstring_view(L"ddg") ? L"Web: DDG" : L"Web: Google");
+        Write(Item(FallbackEngine), next == std::wstring_view(L"yt") ? L"YouTube"
+            : next == std::wstring_view(L"ddg") ? L"DDG" : L"Google");
         Status(L"Default fallback web search updated.");
         break;
     }
@@ -1779,17 +2359,21 @@ void Command(int id, int notify) {
         panel.modalOpen = true;
         ChooseTheme(panel.window);
         panel.modalOpen = false;
+        UpdateNotchHeader();
+        if (HWND btn = Item(Themes)) InvalidateRect(btn, nullptr, FALSE);
         break;
     case AutoHide:
         panel.modalOpen = true;
         OpenAutoHide(panel.window);
         panel.modalOpen = false;
+        if (HWND btn = Item(AutoHide)) InvalidateRect(btn, nullptr, FALSE);
         break;
     case StyleNotch:
     case StylePill:
     case StyleActivity:
         panel.activeStyle = id;
         SetNotchStyle(id - StyleNotch);
+        UpdateNotchHeader();
         for (Control style : { StyleNotch, StylePill, StyleActivity })
             if (HWND button = Item(style)) InvalidateRect(button, nullptr, FALSE);
         break;
@@ -1798,83 +2382,14 @@ void Command(int id, int notify) {
         ilha::TouchQuickControls();
 }
 
-LRESULT DrawCheckbox(const DRAWITEMSTRUCT& item) {
-    const auto& rect = item.rcItem;
-    const int widthPx = rect.right - rect.left;
-    const int heightPx = rect.bottom - rect.top;
-    const bool contrast = HighContrast();
-    const bool focused = (item.itemState & ODS_FOCUS) != 0;
-    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    POINT cursor{};
-    const bool hover = GetCursorPos(&cursor) && WindowFromPoint(cursor) == item.hwndItem;
-    wchar_t text[128]{};
-    GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
-
-    if (!contrast) {
-        if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
-            auto* br = panel.canvas.brush.get();
-            const float wDip = Dip(widthPx), hDip = Dip(heightPx);
-            const float boxSize = 16.f;
-            const float boxTop = (hDip - boxSize) / 2.f;
-            const D2D1_RECT_F box = D2D1::RectF(1.f, boxTop, 1.f + boxSize, boxTop + boxSize);
-            const float rad = Leopard() ? 4.f : 4.5f;
-            if (panel.remember) {
-                if (Leopard()) {
-                    DrawChip(rt, br, box, rad, pressed ? 2 : hover ? 1 : 0, true);
-                } else {
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(box, rad, rad), br);
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                        D2D1::RectF(box.left + 0.5f, box.top + 0.5f, box.right - 0.5f, box.bottom - 0.5f), rad, rad), br, 1.f);
-                }
-                winrt::com_ptr<ID2D1PathGeometry> check;
-                winrt::com_ptr<ID2D1StrokeStyle> stroke;
-                if (SUCCEEDED(panel.canvas.factory->CreatePathGeometry(check.put()))) {
-                    winrt::com_ptr<ID2D1GeometrySink> sink;
-                    if (SUCCEEDED(check->Open(sink.put()))) {
-                        sink->BeginFigure({ box.left + 3.6f, boxTop + 8.4f }, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink->AddLine({ box.left + 6.7f, boxTop + 11.5f });
-                        sink->AddLine({ box.left + 12.4f, boxTop + 4.8f });
-                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                        sink->Close();
-                    }
-                    panel.canvas.factory->CreateStrokeStyle(
-                        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, stroke.put());
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 1));
-                    rt->DrawGeometry(check.get(), br, 1.8f, stroke.get());
-                }
-            } else {
-                DrawChip(rt, br, box, rad, pressed ? 2 : hover ? 1 : 0, false);
-            }
-            if (panel.canvas.tfBody) {
-                panel.canvas.tfBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                DrawD2DText(rt, br, panel.canvas.tfBody.get(), text,
-                            D2D1::RectF(box.right + 8.f, 0.f, wDip - 2.f, hDip), D2DColor(Foreground));
-            }
-            if (focused) {
-                br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f));
-                rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), rad, rad), br, 1.f);
-            }
-            EndCanvas(item.hDC, rect.left, rect.top, widthPx, heightPx);
-            return TRUE;
-        }
+D2D1_COLOR_F ListAccentColor(int accentKind) {
+    switch (accentKind) {
+    case 1: return AccentBlue();
+    case 2: return AccentGreen();
+    case 3: return AccentAmber();
+    case 4: return AccentPurple();
+    default: return D2D1::ColorF(0.65f, 0.68f, 0.74f, 1.f);
     }
-
-    FillRect(item.hDC, &rect, contrast ? GetSysColorBrush(COLOR_WINDOW) : panel.background);
-    const int boxPx = Px(16);
-    RECT box{ rect.left + Px(1), rect.top + (heightPx - boxPx) / 2, rect.left + Px(1) + boxPx, rect.top + (heightPx + boxPx) / 2 };
-    DrawFrameControl(item.hDC, &box, DFC_BUTTON, DFCS_BUTTONCHECK | (panel.remember ? DFCS_CHECKED : 0));
-    RECT label{ box.right + Px(8), rect.top, rect.right, rect.bottom };
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, contrast ? GetSysColor(COLOR_WINDOWTEXT) : Foreground);
-    auto oldFont = SelectObject(item.hDC, panel.font);
-    DrawTextW(item.hDC, text, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(item.hDC, oldFont);
-    if (focused) DrawFocusRect(item.hDC, &rect);
-    return TRUE;
 }
 
 LRESULT DrawListItem(const DRAWITEMSTRUCT& item) {
@@ -1894,15 +2409,26 @@ LRESULT DrawListItem(const DRAWITEMSTRUCT& item) {
     text.resize(copied > 0 ? static_cast<size_t>(copied) : 0);
 
     if (!contrast) {
-        const COLORREF listBg = ChipFill(5);
+        const COLORREF listBg = ChipFill(CardFillPct);
         if (auto* rt = BeginCanvas(widthPx, heightPx, listBg)) {
             auto* br = panel.canvas.brush.get();
             const float wDip = Dip(widthPx), hDip = Dip(heightPx);
+            const int rowId = static_cast<int>(item.itemID);
+            auto& rowAnim = panel.rowAnims[rowId];
+            const float targetHover = hovered ? 1.f : 0.f;
+            if (!rowAnim.init || anim::reduceMotion) {
+                rowAnim.hover = anim::reduceMotion ? targetHover : 0.f;
+                rowAnim.init = true;
+            }
+            rowAnim.target = targetHover;
+            if (!anim::reduceMotion && std::fabs(rowAnim.hover - rowAnim.target) > 0.004f)
+                StartAnimClock();
+
             const D2D1_RECT_F rowRect = D2D1::RectF(1.f, 1.5f, wDip - 1.f, hDip - 1.5f);
-            const float rad = Leopard() ? 4.f : 6.f;
-            if (selected) DrawChip(rt, br, rowRect, rad, 1, Leopard());
-            else if (hovered) {
-                br->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+            const float rad = Leopard() ? 5.f : 8.f;
+            if (selected) DrawChip(rt, br, rowRect, rad, 1.f, 0.f, Leopard() ? 1.f : 0.f);
+            else if (rowAnim.hover > 0.005f) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f * rowAnim.hover));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(rowRect, rad, rad), br);
             }
 
@@ -1913,46 +2439,76 @@ LRESULT DrawListItem(const DRAWITEMSTRUCT& item) {
                 meta.title = text;
             }
 
-            float leftEdge = 8.f;
-            if (meta.glyph && panel.canvas.tfIcon) {
-                const D2D1_COLOR_F glyphInk = meta.active && (!selected || !Leopard())
-                    ? D2D1::ColorF(0.20f, 0.84f, 0.29f, 1.f)
-                    : D2D1::ColorF(1, 1, 1, selected || meta.active ? 0.95f : 0.72f);
-                const wchar_t iconChar[2]{ meta.glyph, 0 };
-                DrawD2DText(rt, br, panel.canvas.tfIcon.get(), iconChar,
-                            D2D1::RectF(7.f, 0.f, 22.f, hDip), glyphInk);
-                leftEdge = 26.f;
+            float leftEdge = 10.f;
+            if (meta.glyph) {
+                const D2D1_COLOR_F accent = ListAccentColor(meta.accentKind);
+                const float badgeS = std::min(22.f, hDip - 9.f);
+                const float badgeY = (hDip - badgeS) / 2.f;
+                const D2D1_RECT_F badgeBox = D2D1::RectF(7.f, badgeY, 7.f + badgeS, badgeY + badgeS);
+                const bool coloredBadge = meta.active || meta.accentKind > 0;
+                const D2D1_COLOR_F badgeFill = selected && Leopard()
+                    ? D2D1::ColorF(1, 1, 1, 0.22f)
+                    : coloredBadge ? D2D1::ColorF(accent.r, accent.g, accent.b, meta.active ? 0.24f : 0.16f)
+                                   : D2D1::ColorF(1, 1, 1, 0.08f);
+                const D2D1_COLOR_F glyphInk = selected && Leopard()
+                    ? D2D1::ColorF(1, 1, 1, 0.98f)
+                    : coloredBadge ? accent : D2D1::ColorF(0.86f, 0.88f, 0.92f, 0.92f);
+                const std::string_view svg = meta.glyph == 0xE701 ? ButtonPath(WifiTab)
+                    : meta.glyph == 0xE702 ? ButtonPath(BluetoothTab)
+                    : meta.glyph == 0xE7F5 ? ButtonPath(SoundTab) : std::string_view{};
+                DrawIconBadge(rt, br, badgeBox, badgeFill, svg, meta.glyph, glyphInk, badgeS / 2.f);
+                leftEdge = badgeBox.right + 9.f;
             }
 
-            float rightLimit = wDip - 8.f;
-            if (!meta.detail.empty() && panel.canvas.tfSupport) {
-                float detailWidth = std::min(std::ceil(ui::TextWidth(panel.canvas.tfSupport.get(), meta.detail)) + 4.f, wDip * 0.48f);
-                const D2D1_RECT_F detailRect = D2D1::RectF(wDip - 8.f - detailWidth, 0.f, wDip - 8.f, hDip);
-                panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                const D2D1_COLOR_F detailColor = meta.active && (!selected || !Leopard())
-                    ? D2D1::ColorF(0.20f, 0.84f, 0.29f, 1.f)
-                    : selected && Leopard() ? D2D1::ColorF(1, 1, 1, 0.92f) : D2DColor(Secondary);
-                DrawD2DText(rt, br, panel.canvas.tfSupport.get(), meta.detail, detailRect, detailColor);
-                rightLimit = detailRect.left - 6.f;
+            float rightLimit = wDip - 10.f;
+            if (!meta.tag.empty() && panel.canvas.tfBadge) {
+                const float tagW = std::min(std::ceil(ui::TextWidth(panel.canvas.tfBadge.get(), meta.tag)) + 12.f, wDip * 0.42f);
+                const float tagH = 17.f;
+                const float tagY = (hDip - tagH) / 2.f;
+                const D2D1_RECT_F tagRect = D2D1::RectF(rightLimit - tagW, tagY, rightLimit, tagY + tagH);
+                const D2D1_COLOR_F accent = ListAccentColor(meta.active ? 2 : meta.accentKind);
+                const D2D1_COLOR_F pillBg = selected && Leopard()
+                    ? D2D1::ColorF(1, 1, 1, 0.22f)
+                    : meta.active ? D2D1::ColorF(accent.r, accent.g, accent.b, 0.20f)
+                                  : D2D1::ColorF(1, 1, 1, 0.08f);
+                const D2D1_COLOR_F pillFg = selected && Leopard()
+                    ? D2D1::ColorF(1, 1, 1, 0.96f)
+                    : meta.active ? accent : D2DColor(Secondary);
+                br->SetColor(pillBg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(tagRect, tagH / 2.f, tagH / 2.f), br);
+                panel.canvas.tfBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawD2DText(rt, br, panel.canvas.tfBadge.get(), meta.tag, tagRect, pillFg);
+                rightLimit = tagRect.left - 6.f;
             }
-            if (meta.secured && panel.canvas.tfIcon) {
-                const wchar_t lockChar[2]{ 0xE72E, 0 };
-                const D2D1_COLOR_F lockInk = selected && Leopard()
-                    ? D2D1::ColorF(1, 1, 1, 0.85f) : D2DColor(Secondary);
-                DrawD2DText(rt, br, panel.canvas.tfIcon.get(), lockChar,
-                            D2D1::RectF(rightLimit - 12.f, 0.f, rightLimit, hDip), lockInk);
-                rightLimit -= 16.f;
+            if (meta.secured && panel.canvas.factory) {
+                const D2D1_RECT_F lockRect = D2D1::RectF(rightLimit - 14.f, (hDip - 14.f) / 2.f, rightLimit, (hDip + 14.f) / 2.f);
+                br->SetColor(selected && Leopard() ? D2D1::ColorF(1, 1, 1, 0.88f) : D2DColor(Secondary));
+                DrawSvgIcon(rt, br, LockIconPath, lockRect, panel.canvas.factory.get(), panel.canvas.icons, 12.f, 1.8f);
+                rightLimit -= 18.f;
             }
 
-            auto* titleFmt = (meta.active || selected) && panel.canvas.tfChip
-                ? panel.canvas.tfChip.get() : panel.canvas.tfBody.get();
-            if (titleFmt) {
-                titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                DrawD2DText(rt, br, titleFmt, meta.title,
-                            D2D1::RectF(leftEdge, 0.f, std::max(leftEdge, rightLimit), hDip), D2DColor(Foreground));
+            const bool twoLine = !meta.detail.empty() && hDip >= 31.f && panel.canvas.tfRowTitle && panel.canvas.tfRowSub;
+            if (twoLine) {
+                const float midY = hDip * 0.50f;
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), meta.title,
+                            D2D1::RectF(leftEdge, 2.f, std::max(leftEdge, rightLimit), midY + 1.f),
+                            D2DColor(Foreground));
+                panel.canvas.tfRowSub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowSub.get(), meta.detail,
+                            D2D1::RectF(leftEdge, midY - 1.f, std::max(leftEdge, rightLimit), hDip - 2.f),
+                            selected && Leopard() ? D2D1::ColorF(1, 1, 1, 0.82f) : D2DColor(Secondary));
+            } else {
+                auto* titleFmt = (meta.active || selected) && panel.canvas.tfChip
+                    ? panel.canvas.tfChip.get() : panel.canvas.tfBody.get();
+                if (titleFmt) {
+                    titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    DrawD2DText(rt, br, titleFmt, meta.title,
+                                D2D1::RectF(leftEdge, 0.f, std::max(leftEdge, rightLimit), hDip), D2DColor(Foreground));
+                }
             }
             if (focused) {
-                br->SetColor(D2D1::ColorF(1, 1, 1, 0.45f));
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.42f));
                 rt->DrawRoundedRectangle(D2D1::RoundedRect(
                     D2D1::RectF(1.5f, 2.f, wDip - 1.5f, hDip - 2.f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
             }
@@ -1974,18 +2530,114 @@ LRESULT DrawListItem(const DRAWITEMSTRUCT& item) {
     return TRUE;
 }
 
+void DrawOverviewGroup(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
+                       const OverviewGroup& group, float offsetX = 0, float offsetY = 0) {
+    D2D1_RECT_F bounds = D2D1::RectF(group.x - offsetX, group.y - offsetY,
+        group.x + group.width - offsetX, group.y + group.height - offsetY);
+    const float radius = Leopard() ? 6.f : 12.f;
+    const bool shortcuts = group.y == 54;
+    brush->SetColor(D2DColor(ChipFill(shortcuts ? 5 : 9)));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(bounds, radius, radius), brush);
+    bounds.left += 0.5f;
+    bounds.top += 0.5f;
+    bounds.right -= 0.5f;
+    bounds.bottom -= 0.5f;
+    brush->SetColor(D2D1::ColorF(1, 1, 1, shortcuts ? 0.075f : 0.12f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(bounds, radius - 0.5f, radius - 0.5f), brush);
+
+    const int count = group.Count();
+    if (group.y != 8) return;
+    brush->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+    for (int i = 1; i < count; ++i) {
+        const float x = group.x + group.width * i / count - offsetX;
+        rt->DrawLine(D2D1::Point2F(x, bounds.top + 9), D2D1::Point2F(x, bounds.bottom - 9), brush);
+    }
+}
+
+void DrawOverviewButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const DRAWITEMSTRUCT& item,
+                        float width, float height, float hoverBlend, float pressBlend, float selectBlend,
+                        bool selected, bool disabled) {
+    const auto id = item.CtlID;
+    POINT origin{};
+    MapWindowPoints(item.hwndItem, panel.window, &origin, 1);
+    for (const auto& group : panel.overviewGroups) {
+        if (std::none_of(group.actions.begin(), group.actions.end(),
+                [id](const auto& action) { return action.id == id; })) continue;
+        DrawOverviewGroup(rt, brush, group, Dip(origin.x), Dip(origin.y));
+        break;
+    }
+
+    const bool primary = id == Play;
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const auto inset = D2D1::RectF(4, 4, width - 4, height - 4);
+    const auto action = D2D1::RoundedRect(inset, 8, 8);
+    if (primary) {
+        const float restAlpha = 0.22f + 0.14f * hoverBlend;
+        const float alpha = disabled ? 0.08f : restAlpha + (0.63f - restAlpha) * pressBlend;
+        brush->SetColor(D2D1::ColorF(1, 1, 1, alpha));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(width / 2, height / 2), 13, 13), brush);
+    } else if (hoverBlend > 0.005f || pressBlend > 0.005f || selectBlend > 0.005f) {
+        const auto neutral = D2D1::ColorF(1, 1, 1, std::max(0.09f * hoverBlend, 0.18f * pressBlend));
+        const float selAlpha = 0.12f + 0.07f * hoverBlend + 0.06f * pressBlend;
+        const auto selCol = D2D1::ColorF(0.42f, 0.71f, 0.95f, selAlpha);
+        brush->SetColor(LerpColor(neutral, selCol, selectBlend));
+        rt->FillRoundedRectangle(action, brush);
+    }
+
+    const auto neutralInk = D2D1::ColorF(0.90f, 0.92f, 0.95f);
+    const auto selectInk = D2D1::ColorF(0.72f, 0.87f, 1.f);
+    const auto ink = disabled ? D2D1::ColorF(0.70f, 0.74f, 0.79f, 0.48f)
+        : LerpColor(neutralInk, selectInk, selectBlend);
+    brush->SetColor(ink);
+    DrawSvgIcon(rt, brush, ButtonPath(id, id == Lyrics && selected), width, height);
+    if (id == HotspotToggle && selected && !disabled)
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(width - 9, 9), 1.8f, 1.8f), brush);
+    if (focused) {
+        brush->SetColor(D2D1::ColorF(0.69f, 0.83f, 1.f, 0.85f));
+        rt->DrawRoundedRectangle(action, brush);
+    }
+}
+
+std::wstring ButtonCaption(HWND window, UINT id, Action editorAction) {
+    if (editorAction != Action::Count) {
+        constexpr const wchar_t* captions[] {
+            L"Home", L"Timer", L"Clipboard", L"Shelf", L"System", L"Wi-Fi", L"Bluetooth", L"Hotspot",
+            L"Sound", L"Display", L"Search", L"Notch", L"Previous", L"Play", L"Next", L"Lyrics"
+        };
+        static_assert(std::size(captions) == Actions.size());
+        return captions[static_cast<std::size_t>(editorAction)];
+    }
+    if (id == ResetLayout) return L"Reset";
+    if (id == OpenTerminal) return L"Terminal";
+    if (id == Settings && panel.page == Page::Search) return L"Settings";
+    if (id == StyleActivity) return L"Activity only";
+    wchar_t text[160]{};
+    GetWindowTextW(window, text, static_cast<int>(std::size(text)));
+    if (id == HotkeyCapture && std::wstring_view(text) == L"Custom shortcut") return L"Custom…";
+    return text;
+}
+
+ButtonRole RoleForButton(UINT id, bool editorButton) {
+    if (editorButton) return ButtonRole::EditorTile;
+    if (id == Back) return ButtonRole::BackCircle;
+    if (id == Primary || id == Submit) return ButtonRole::PrimaryCta;
+    if (id == RadioToggle || id == HotspotToggle) return ButtonRole::ToggleCard;
+    if (id == StyleNotch || id == StylePill || id == StyleActivity ||
+        id == HotkeyPreset1 || id == HotkeyPreset2 || id == HotkeyCapture) return ButtonRole::Segment;
+    if (panel.page == Page::Notch && (id == Themes || id == AutoHide || id == SearchSettingsBtn))
+        return ButtonRole::SettingsRow;
+    if (id == Remember) return ButtonRole::CheckboxRow;
+    if (id == Mute) return ButtonRole::MutePill;
+    return ButtonRole::SecondaryPill;
+}
+
 LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     if (item.CtlType == ODT_LISTBOX) return DrawListItem(item);
-    if (item.CtlID == Remember) return DrawCheckbox(item);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool contrast = HighContrast();
     POINT cursor{};
     const bool hover = !disabled && GetCursorPos(&cursor) && WindowFromPoint(cursor) == item.hwndItem;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    const bool filterSelected = panel.page == Page::Apps &&
-        ((item.CtlID == FilterAll && panel.appFilter == AppFilter::All) ||
-         (item.CtlID == FilterOpen && panel.appFilter == AppFilter::Open) ||
-         (item.CtlID == FilterBg && panel.appFilter == AppFilter::Background));
     bool hotkeySelected = false;
     if (panel.page == Page::SearchSettings) {
         const auto hk = SearchHotkey();
@@ -1996,62 +2648,339 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     }
     const bool hotspotSelected = (panel.page == Page::Overview || panel.page == Page::Wifi) &&
         item.CtlID == HotspotToggle && panel.hotspot.state == HotspotState::On;
-    const bool selected = static_cast<int>(item.CtlID) == panel.activeStyle || filterSelected || hotkeySelected || hotspotSelected;
-    const bool accentDanger = !disabled && (item.CtlID == KillSafe || (item.CtlID == Submit && panel.confirmKillSafe));
-    const bool accentSuccess = !disabled && hotspotSelected;
+    const bool editorButton = panel.page == Page::Layout && item.CtlID >= LayoutFirst &&
+        item.CtlID - LayoutFirst < Actions.size();
+    const auto editorAction = editorButton ? static_cast<Action>(item.CtlID - LayoutFirst) : Action::Count;
+    const auto id = editorButton ? static_cast<UINT>(Info(editorAction).id) : item.CtlID;
+    const bool labeled = panel.page != Page::Overview;
+    const auto caption = labeled ? ButtonCaption(item.hwndItem, id, editorAction) : std::wstring{};
+    const bool lyricsEnabled = id == Lyrics && shell::Setting(L"lyrics", L"1") != L"0";
+    const bool selected = static_cast<int>(id) == panel.activeStyle || hotkeySelected || hotspotSelected ||
+        (id == RadioToggle && panel.radio == RadioState::On) || (id == Mute && panel.audio.muted) ||
+        (id == Remember && panel.remember) || lyricsEnabled;
     const auto& rect = item.rcItem;
     const int widthPx = rect.right - rect.left;
     const int heightPx = rect.bottom - rect.top;
-    wchar_t text[128]{};
-    GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
+    const ButtonRole role = RoleForButton(id, editorButton);
+    auto& anim = panel.controlAnims[item.CtlID];
+    const float targetHover = hover ? 1.f : 0.f;
+    const float targetPress = pressed ? 1.f : 0.f;
+    const float targetSelect = selected ? 1.f : 0.f;
+    if (!anim.init || anim::reduceMotion) {
+        anim.hover = anim::reduceMotion ? targetHover : 0.f;
+        anim.press = anim::reduceMotion ? targetPress : 0.f;
+        anim.toggle = targetSelect;
+        anim.init = true;
+    }
+    anim.targetHover = targetHover;
+    anim.targetPress = targetPress;
+    anim.targetToggle = targetSelect;
+    if (!anim::reduceMotion && (std::fabs(anim.hover - anim.targetHover) > 0.004f ||
+                                std::fabs(anim.press - anim.targetPress) > 0.004f ||
+                                std::fabs(anim.toggle - anim.targetToggle) > 0.004f)) {
+        StartAnimClock();
+    }
+    const float hoverB = anim.hover;
+    const float pressB = anim.press;
+    const float selectB = anim.toggle;
 
-    if (!contrast) {
-        if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
-            auto* br = panel.canvas.brush.get();
-            const float wDip = Dip(widthPx), hDip = Dip(heightPx);
-            const D2D1_RECT_F chipRect = D2D1::RectF(0.f, 0.f, wDip, hDip);
-            const float rad = std::min(ChipRadius(hDip), std::min(wDip, hDip) / 2.f);
-            DrawChip(rt, br, chipRect, rad, pressed ? 2 : hover ? 1 : 0, selected);
-            if (accentDanger && !selected) {
-                br->SetColor(D2D1::ColorF(0.90f, 0.24f, 0.22f, pressed ? 0.34f : hover ? 0.24f : 0.16f));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(chipRect, rad, rad), br);
-                br->SetColor(D2D1::ColorF(1.f, 0.44f, 0.40f, hover || pressed ? 0.55f : 0.36f));
-                rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
-            } else if (accentSuccess) {
-                br->SetColor(D2D1::ColorF(0.16f, 0.78f, 0.40f, pressed ? 0.34f : hover ? 0.26f : 0.18f));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(chipRect, rad, rad), br);
-                br->SetColor(D2D1::ColorF(0.32f, 0.90f, 0.52f, hover || pressed ? 0.65f : 0.45f));
-                rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
-            }
+    const COLORREF clear = contrast ? GetSysColor(COLOR_WINDOW)
+        : (role == ButtonRole::EditorTile || role == ButtonRole::Segment ||
+           role == ButtonRole::SettingsRow || role == ButtonRole::CheckboxRow ||
+           role == ButtonRole::MutePill) ? ChipFill(CardFillPct) : panel.surface;
 
-            const D2D1_COLOR_F ink = disabled ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(1, 1, 1, 1);
-            const wchar_t glyph = ButtonGlyph(item.CtlID);
-            if (glyph && panel.canvas.tfIcon && panel.canvas.tfChip) {
-                const float textWidth = ui::TextWidth(panel.canvas.tfChip.get(), text);
-                const float iconWidth = 14.f, gap = 6.f;
-                const float left = std::max(6.f, (wDip - iconWidth - gap - textWidth) / 2.f);
-                const D2D1_RECT_F iconRect = D2D1::RectF(left, 0.f, left + iconWidth, hDip);
-                const wchar_t iconText[2]{ glyph, 0 };
-                DrawD2DText(rt, br, panel.canvas.tfIcon.get(), iconText, iconRect, ink);
-                panel.canvas.tfChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                DrawD2DText(rt, br, panel.canvas.tfChip.get(), text,
-                            D2D1::RectF(iconRect.right + gap, 0.f, wDip - 6.f, hDip), ink);
-            } else if (panel.canvas.tfChip) {
-                panel.canvas.tfChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                DrawD2DText(rt, br, panel.canvas.tfChip.get(), text,
-                            D2D1::RectF(6.f, 0.f, wDip - 6.f, hDip), ink);
-            }
-            if (item.itemState & ODS_FOCUS) {
-                br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f));
-                const float focusRad = std::max(0.f, rad - 2.f);
-                rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(2.f, 2.f, wDip - 2.f, hDip - 2.f), focusRad, focusRad), br, 1.f);
-            }
+    if (auto* rt = BeginCanvas(widthPx, heightPx, clear)) {
+        auto* br = panel.canvas.brush.get();
+        const float wDip = Dip(widthPx), hDip = Dip(heightPx);
+        if (panel.page == Page::Overview && !contrast) {
+            DrawOverviewButton(rt, br, item, wDip, hDip, hoverB, pressB, selectB, selected, disabled);
             EndCanvas(item.hDC, rect.left, rect.top, widthPx, heightPx);
             return TRUE;
         }
+
+        const D2D1_RECT_F full = D2D1::RectF(0.f, 0.f, wDip, hDip);
+        const float rad = std::min(ChipRadius(hDip), std::min(wDip, hDip) / 2.f);
+        const auto path = ButtonPath(id, lyricsEnabled || (editorButton && id == Lyrics));
+
+        if (contrast) {
+            br->SetColor(D2DColor(GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_BTNFACE)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(full, rad, rad), br);
+            br->SetColor(D2DColor(GetSysColor(COLOR_BTNTEXT)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), rad, rad), br);
+            const auto ink = D2DColor(GetSysColor(disabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT));
+            br->SetColor(ink);
+            if (panel.canvas.tfChip && !caption.empty() && role != ButtonRole::BackCircle) {
+                panel.canvas.tfChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawD2DText(rt, br, panel.canvas.tfChip.get(), caption, D2D1::RectF(4, 0, wDip - 4, hDip), ink);
+            } else {
+                DrawSvgIcon(rt, br, path, wDip, hDip);
+            }
+        } else if (role == ButtonRole::BackCircle) {
+            const float r = Leopard() ? 6.f : hDip / 2.f;
+            DrawChip(rt, br, full, r, hoverB, pressB, 0.f);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f + 0.11f * hoverB + 0.04f * pressB * (1.f - hoverB)));
+            DrawSvgIcon(rt, br, path, D2D1::RectF(-1.f, 0.f, wDip - 1.f, hDip),
+                        panel.canvas.factory.get(), panel.canvas.icons, 15.f, 2.2f);
+        } else if (role == ButtonRole::ToggleCard) {
+            const float cRad = CardRadius();
+            const int cardFill = static_cast<int>(std::lround(5.f + 3.f * hoverB + 2.f * pressB));
+            DrawCard(rt, br, full, cRad, cardFill, 0.11f + 0.09f * selectB + 0.03f * hoverB, false);
+            const bool isWifi = id == RadioToggle && panel.page == Page::Wifi;
+            const bool isBt = id == RadioToggle && panel.page == Page::Bluetooth;
+            const bool isHotspot = id == HotspotToggle;
+            const bool isBusy = (isHotspot && panel.hotspot.state == HotspotState::Busy) ||
+                (!isHotspot && Busy());
+            const D2D1_COLOR_F activeColor = isHotspot ? AccentGreen() : AccentBlue();
+            const D2D1_COLOR_F badgeBg = (isHotspot && panel.hotspot.state == HotspotState::Busy)
+                ? AccentAmber()
+                : LerpColor(D2D1::ColorF(1, 1, 1, 0.11f), activeColor, selectB);
+            const float badgeS = 28.f;
+            const float badgeY = (hDip - badgeS) / 2.f;
+            DrawIconBadge(rt, br, D2D1::RectF(10.f, badgeY, 10.f + badgeS, badgeY + badgeS),
+                          badgeBg, path, 0, D2D1::ColorF(1, 1, 1, disabled && !selected ? 0.55f : 0.98f),
+                          Leopard() ? 7.f : badgeS / 2.f);
+
+            const std::wstring titleText = isWifi ? L"Wi-Fi" : isBt ? L"Bluetooth" : L"Hotspot";
+            std::wstring subText;
+            if (isHotspot) {
+                subText = panel.hotspot.state == HotspotState::On ? L"Sharing"
+                    : panel.hotspot.state == HotspotState::Busy ? L"Updating…"
+                    : panel.hotspot.state == HotspotState::Unavailable ? L"Unavailable" : L"Off";
+            } else {
+                subText = panel.radio == RadioState::On ? (isBt ? L"Discoverable" : L"On")
+                    : panel.radio == RadioState::Off ? L"Off" : L"Checking…";
+            }
+            const float switchW = 30.f, switchH = 16.f;
+            const float switchX = wDip - 10.f - switchW;
+            const float switchY = (hDip - switchH) / 2.f;
+            DrawToggleSwitch(rt, br, D2D1::RectF(switchX, switchY, switchX + switchW, switchY + switchH),
+                             selectB, activeColor);
+            const float textLeft = 10.f + badgeS + 9.f;
+            const float textRight = switchX - 6.f;
+            if (panel.canvas.tfRowTitle) {
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), titleText,
+                            D2D1::RectF(textLeft, 6.f, textRight, hDip * 0.54f),
+                            D2D1::ColorF(1, 1, 1, isBusy ? 0.65f : 0.96f));
+            }
+            if (panel.canvas.tfRowSub) {
+                panel.canvas.tfRowSub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                const auto onSubColor = D2D1::ColorF(activeColor.r * 0.5f + 0.5f, activeColor.g * 0.5f + 0.5f, activeColor.b * 0.5f + 0.5f, 0.95f);
+                DrawD2DText(rt, br, panel.canvas.tfRowSub.get(), subText,
+                            D2D1::RectF(textLeft, hDip * 0.48f, textRight, hDip - 6.f),
+                            LerpColor(D2DColor(Secondary), onSubColor, selectB));
+            }
+        } else if (role == ButtonRole::Segment) {
+            const float sRad = Leopard() ? 4.f : Glassy() ? hDip / 2.f : 8.f;
+            if (Leopard()) {
+                if (selectB > 0.01f || hoverB > 0.01f || pressB > 0.01f)
+                    DrawChip(rt, br, full, sRad, hoverB, pressB, selectB);
+            } else {
+                const float selAlpha = 0.17f + 0.04f * hoverB + 0.05f * pressB * (1.f - hoverB);
+                const float idleAlpha = std::max(0.08f * hoverB, 0.13f * pressB);
+                const float segAlpha = idleAlpha * (1.f - selectB) + selAlpha * selectB;
+                if (segAlpha > 0.005f) {
+                    br->SetColor(D2D1::ColorF(1, 1, 1, segAlpha));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(full, sRad, sRad), br);
+                }
+                if (selectB > 0.01f) {
+                    if (Glassy()) {
+                        vidro::Borda(rt, full, sRad, 1.f, true, panel.theme == Theme::Golden ? 0.9f : 0.6f, true, 0.9f * selectB);
+                    } else {
+                        br->SetColor(D2D1::ColorF(1, 1, 1, 0.26f * selectB));
+                        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                            D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), sRad - 0.5f, sRad - 0.5f), br, 1.f);
+                    }
+                }
+            }
+            const bool showIcon = id == StyleNotch || id == StylePill || id == StyleActivity;
+            const float hoverInk = 0.72f + 0.18f * hoverB;
+            const auto ink = D2D1::ColorF(1, 1, 1, hoverInk + (1.f - hoverInk) * selectB);
+            br->SetColor(ink);
+            if (showIcon && panel.canvas.tfChip) {
+                constexpr float IconBox = 18.f, Gap = 4.f, Pad = 6.f;
+                auto* fmt = panel.canvas.tfChip.get();
+                const float avail = std::max(0.f, wDip - IconBox - Gap - 2 * Pad);
+                const float textW = std::min(avail, ui::TextWidth(fmt, caption) + 1.f);
+                const float left = (wDip - IconBox - Gap - textW) / 2.f;
+                DrawSvgIcon(rt, br, path, D2D1::RectF(left, 0, left + IconBox, hDip),
+                            panel.canvas.factory.get(), panel.canvas.icons, 15.f, 1.9f);
+                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, fmt, caption, D2D1::RectF(left + IconBox + Gap, 0, wDip - Pad, hDip), ink);
+            } else if (panel.canvas.tfChip) {
+                panel.canvas.tfChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawD2DText(rt, br, panel.canvas.tfChip.get(), caption, D2D1::RectF(6.f, 0, wDip - 6.f, hDip), ink);
+            }
+        } else if (role == ButtonRole::SettingsRow) {
+            const float rRad = Leopard() ? 4.f : 8.f;
+            const float bgAlpha = std::max(0.06f * hoverB, 0.12f * pressB);
+            if (bgAlpha > 0.005f) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, bgAlpha));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(full, rRad, rRad), br);
+            }
+            const D2D1_COLOR_F badgeColor = id == Themes ? AccentPurple()
+                : id == AutoHide ? AccentAmber() : AccentBlue();
+            const float badgeS = 24.f;
+            const float badgeY = (hDip - badgeS) / 2.f;
+            DrawIconBadge(rt, br, D2D1::RectF(10.f, badgeY, 10.f + badgeS, badgeY + badgeS),
+                          badgeColor, path, 0, D2D1::ColorF(1, 1, 1, 0.98f), Leopard() ? 6.f : 7.f);
+            const std::wstring rightVal = id == Themes ? ActiveThemeLabel()
+                : id == AutoHide ? ActiveAutoHideLabel()
+                : FormatHotkey(SearchHotkey().modifiers, SearchHotkey().vk);
+            const float chevLeft = wDip - 22.f;
+            br->SetColor(D2DColor(Secondary));
+            DrawSvgIcon(rt, br, ButtonPath(ChevronRight), D2D1::RectF(chevLeft, 0, wDip - 6.f, hDip),
+                        panel.canvas.factory.get(), panel.canvas.icons, 13.f, 2.f);
+            float valW = 0.f;
+            if (panel.canvas.tfSupport && !rightVal.empty()) {
+                valW = std::min(120.f, std::ceil(ui::TextWidth(panel.canvas.tfSupport.get(), rightVal)) + 6.f);
+                panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                DrawD2DText(rt, br, panel.canvas.tfSupport.get(), rightVal,
+                            D2D1::RectF(chevLeft - valW - 4.f, 0, chevLeft - 2.f, hDip), D2DColor(Secondary));
+            }
+            if (panel.canvas.tfRowTitle) {
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), caption,
+                            D2D1::RectF(10.f + badgeS + 10.f, 0, chevLeft - valW - 10.f, hDip), D2DColor(Foreground));
+            }
+        } else if (role == ButtonRole::CheckboxRow) {
+            const float rRad = Leopard() ? 4.f : 7.f;
+            const float bgAlpha = std::max(0.05f * hoverB, 0.10f * pressB);
+            if (bgAlpha > 0.005f) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, bgAlpha));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(full, rRad, rRad), br);
+            }
+            const float boxS = 16.f;
+            const float boxY = (hDip - boxS) / 2.f;
+            const D2D1_RECT_F box = D2D1::RectF(4.f, boxY, 4.f + boxS, boxY + boxS);
+            br->SetColor(LerpColor(D2D1::ColorF(1, 1, 1, 0.12f),
+                                   Leopard() ? AccentBlue() : D2D1::ColorF(1, 1, 1, 0.94f), selectB));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(box, 4.f, 4.f), br);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f + 0.10f * selectB));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 4.f, 4.f), br, 1.f);
+            if (selectB > 0.01f) {
+                auto checkInk = Leopard() ? D2D1::ColorF(1, 1, 1, selectB) : D2D1::ColorF(0.06f, 0.06f, 0.08f, selectB);
+                br->SetColor(checkInk);
+                DrawSvgIcon(rt, br, ButtonPath(Remember), box, panel.canvas.factory.get(), panel.canvas.icons, 12.f, 2.4f);
+            }
+            if (panel.canvas.tfBody) {
+                panel.canvas.tfBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfBody.get(), caption,
+                            D2D1::RectF(box.right + 9.f, 0, wDip - 4.f, hDip), D2DColor(Foreground));
+            }
+        } else if (role == ButtonRole::MutePill) {
+            const float mRad = Leopard() ? 5.f : hDip / 2.f;
+            if (selectB < 0.99f)
+                DrawChip(rt, br, full, mRad, hoverB, pressB, 0.f);
+            if (selectB > 0.01f) {
+                const float muteAlpha = (0.20f + 0.06f * hoverB + 0.08f * pressB * (1.f - hoverB)) * selectB;
+                br->SetColor(D2D1::ColorF(1.f, 0.27f, 0.23f, muteAlpha));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(full, mRad, mRad), br);
+                br->SetColor(D2D1::ColorF(1.f, 0.42f, 0.38f, 0.55f * selectB));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), mRad - 0.5f, mRad - 0.5f), br, 1.f);
+            }
+            const auto offInk = D2D1::ColorF(1, 1, 1, disabled ? 0.42f : 0.92f);
+            const auto onInk = D2D1::ColorF(1.f, 0.68f, 0.65f, 1.f);
+            const D2D1_COLOR_F ink = LerpColor(offInk, onInk, selectB);
+            br->SetColor(ink);
+            if (panel.canvas.tfBadge) {
+                constexpr float IconBox = 16.f, Gap = 3.f, Pad = 5.f;
+                auto* fmt = panel.canvas.tfBadge.get();
+                const float avail = std::max(0.f, wDip - IconBox - Gap - 2 * Pad);
+                const float labelW = std::min(avail, ui::TextWidth(fmt, caption) + 1.f);
+                const float left = (wDip - IconBox - Gap - labelW) / 2.f;
+                DrawSvgIcon(rt, br, path, D2D1::RectF(left, 0, left + IconBox, hDip),
+                            panel.canvas.factory.get(), panel.canvas.icons, 13.f, 2.f);
+                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, fmt, caption, D2D1::RectF(left + IconBox + Gap, 0, wDip - Pad, hDip), ink);
+            }
+        } else if (role == ButtonRole::PrimaryCta) {
+            const bool statusDone = caption == L"Connected" || caption == L"Paired";
+            D2D1_COLOR_F ink = D2D1::ColorF(0.06f, 0.06f, 0.08f, 1.f);
+            if (statusDone) {
+                const auto green = AccentGreen();
+                br->SetColor(D2D1::ColorF(green.r, green.g, green.b, 0.16f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(full, rad, rad), br);
+                br->SetColor(D2D1::ColorF(green.r, green.g, green.b, 0.45f));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1.f);
+                ink = green;
+            } else if (disabled) {
+                DrawChip(rt, br, full, rad, 0.f, 0.f, 0.f);
+                ink = D2D1::ColorF(1, 1, 1, 0.40f);
+            } else if (Leopard()) {
+                DrawChip(rt, br, full, rad, hoverB, pressB, 1.f);
+                ink = D2D1::ColorF(1, 1, 1, 0.98f);
+            } else {
+                const float ctaAlpha = 0.95f - 0.05f * hoverB * (1.f - pressB) - 0.15f * pressB;
+                br->SetColor(D2D1::ColorF(1, 1, 1, ctaAlpha));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(full, rad, rad), br);
+            }
+            br->SetColor(ink);
+            if (panel.canvas.tfChip && !caption.empty()) {
+                constexpr std::string_view copyPath =
+                    "M 8 8 L 21 8 L 21 21 L 8 21 Z M 4 16 L 3 16 L 3 3 L 16 3 L 16 4";
+                const auto ctaPath = statusDone ? std::string_view(ButtonPath(Submit))
+                    : id == Primary && panel.page == Page::Search && caption == L"Copy" ? copyPath : path;
+                constexpr float IconBox = 18.f, Gap = 4.f, Pad = 8.f;
+                auto* fmt = panel.canvas.tfChip.get();
+                const float avail = std::max(0.f, wDip - IconBox - Gap - 2 * Pad);
+                const float labelW = std::min(avail, ui::TextWidth(fmt, caption) + 1.f);
+                const float left = (wDip - IconBox - Gap - labelW) / 2.f;
+                if (!ctaPath.empty()) {
+                    DrawSvgIcon(rt, br, ctaPath, D2D1::RectF(left, 0, left + IconBox, hDip),
+                                panel.canvas.factory.get(), panel.canvas.icons, 15.f, 2.1f);
+                    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    DrawD2DText(rt, br, fmt, caption, D2D1::RectF(left + IconBox + Gap, 0, wDip - Pad, hDip), ink);
+                } else {
+                    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    DrawD2DText(rt, br, fmt, caption, D2D1::RectF(Pad, 0, wDip - Pad, hDip), ink);
+                }
+            }
+        } else if (role == ButtonRole::EditorTile) {
+            DrawChip(rt, br, full, rad, hoverB, pressB, 0.f);
+            auto iconInk = D2D1::ColorF(1, 1, 1, disabled ? 0.45f : 0.95f);
+            if (panel.drag && panel.drag->moving && panel.drag->action == editorAction) iconInk.a = 0.35f;
+            br->SetColor(iconInk);
+            DrawSvgIcon(rt, br, path, D2D1::RectF(0, 2, wDip, 26), panel.canvas.factory.get(), panel.canvas.icons, 17.f, 1.9f);
+            DrawD2DText(rt, br, panel.canvas.tfTile.get(), caption, D2D1::RectF(2, 25, wDip - 2, hDip - 2), iconInk);
+        } else {
+            DrawChip(rt, br, full, rad, hoverB, pressB, selectB);
+            const auto ink = D2D1::ColorF(1, 1, 1, disabled ? 0.42f : 0.95f);
+            br->SetColor(ink);
+            if (panel.canvas.tfChip && !caption.empty()) {
+                constexpr float IconBox = 18.f, Gap = 4.f, Pad = 6.f;
+                auto* fmt = panel.canvas.tfChip.get();
+                const float avail = std::max(0.f, wDip - IconBox - Gap - 2 * Pad);
+                const float labelWidth = std::min(avail, ui::TextWidth(fmt, caption) + 1.f);
+                const float left = (wDip - IconBox - Gap - labelWidth) / 2.f;
+                if (!path.empty()) {
+                    DrawSvgIcon(rt, br, path, D2D1::RectF(left, 0, left + IconBox, hDip),
+                                panel.canvas.factory.get(), panel.canvas.icons, 14.5f, 1.95f);
+                    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    DrawD2DText(rt, br, fmt, caption,
+                                D2D1::RectF(left + IconBox + Gap, 0, wDip - Pad, hDip), ink);
+                } else {
+                    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    DrawD2DText(rt, br, fmt, caption, D2D1::RectF(Pad, 0, wDip - Pad, hDip), ink);
+                }
+            } else {
+                DrawSvgIcon(rt, br, path, wDip, hDip);
+            }
+        }
+
+        if (item.itemState & ODS_FOCUS) {
+            br->SetColor(contrast ? D2DColor(GetSysColor(COLOR_BTNTEXT))
+                : (role == ButtonRole::PrimaryCta && !disabled && !Leopard())
+                ? D2D1::ColorF(0.04f, 0.52f, 1.f, 0.85f) : D2D1::ColorF(1, 1, 1, 0.55f));
+            const float focusRad = std::max(0.f, rad - 2.f);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(2.f, 2.f, wDip - 2.f, hDip - 2.f), focusRad, focusRad), br, 1.f);
+        }
+        EndCanvas(item.hDC, rect.left, rect.top, widthPx, heightPx);
+        return TRUE;
     }
 
     const COLORREF fill = contrast ? GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_BTNFACE) :
@@ -2070,20 +2999,14 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     SetBkMode(item.hDC, TRANSPARENT);
     SetTextColor(item.hDC, contrast ? GetSysColor(disabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT) :
         disabled ? RGB(125, 125, 125) : Foreground);
-    auto oldFont = SelectObject(item.hDC, panel.font);
-    if (wchar_t glyph = ButtonGlyph(item.CtlID)) {
-        SIZE caption{};
-        GetTextExtentPoint32W(item.hDC, text, static_cast<int>(wcslen(text)), &caption);
-        const int iconWidth = Px(14), gap = Px(6);
-        const int left = rect.left + (widthPx - iconWidth - gap - caption.cx) / 2;
-        RECT icon{ left, rect.top, left + iconWidth, rect.bottom };
-        SelectObject(item.hDC, panel.icons);
-        DrawTextW(item.hDC, &glyph, 1, &icon, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(item.hDC, panel.font);
-        label.left = icon.right + gap;
-        label.right = label.left + caption.cx;
+    auto oldFont = SelectObject(item.hDC, labeled ? (editorButton ? panel.support : panel.font) : panel.icons);
+    if (labeled) {
+        DrawTextW(item.hDC, caption.c_str(), -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    } else {
+        wchar_t glyph = ButtonGlyph(item.CtlID);
+        if (!glyph) glyph = 0xE946;
+        DrawTextW(item.hDC, &glyph, 1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    DrawTextW(item.hDC, text, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(item.hDC, oldFont);
     if (item.itemState & ODS_FOCUS) {
         label = rect;
@@ -2105,13 +3028,13 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
     const bool enabled = IsWindowEnabled(slider);
     const int level = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
 
-    if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
+    if (auto* rt = BeginCanvas(widthPx, heightPx, ChipFill(CardFillPct))) {
         auto* br = panel.canvas.brush.get();
         const float wDip = Dip(widthPx), hDip = Dip(heightPx);
         const float trackLeft = Dip(track.left), trackRight = Dip(track.right);
         const float centerY = Dip((thumb.top + thumb.bottom) / 2);
         const float center = trackLeft + (trackRight - trackLeft) * level / 100.f;
-        const float halfTrack = 2.f, knob = 6.f;
+        const float halfTrack = 3.5f, knob = 7.f;
         const D2D1_RECT_F rail{ trackLeft, centerY - halfTrack, trackRight, centerY + halfTrack };
         if (Leopard()) {
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f));
@@ -2119,7 +3042,7 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(rail, halfTrack, halfTrack), br, 0.75f);
         } else {
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.20f));
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(rail, halfTrack, halfTrack), br);
         }
         if (enabled) {
@@ -2139,10 +3062,11 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
                 br->SetColor(D2D1::ColorF(1, 1, 1, 0.65f));
                 rt->DrawEllipse(D2D1::Ellipse({ center, centerY }, knob - 0.5f, knob - 0.5f), br, 0.8f);
             } else {
-                br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
+                const bool mutedSound = panel.page == Page::Sound && panel.audio.muted;
+                br->SetColor(mutedSound ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(1, 1, 1, 0.94f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, halfTrack, halfTrack), br);
                 br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
-                rt->FillEllipse(D2D1::Ellipse({ center, centerY }, knob + 0.75f, knob + 0.75f), br);
+                rt->FillEllipse(D2D1::Ellipse({ center, centerY + 0.5f }, knob + 0.8f, knob + 0.8f), br);
                 br->SetColor(D2D1::ColorF(1, 1, 1, 1));
                 rt->FillEllipse(D2D1::Ellipse({ center, centerY }, knob, knob), br);
             }
@@ -2150,25 +3074,26 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
         if (GetFocus() == slider) {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.45f));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                D2D1::RectF(1.f, 1.f, wDip - 1.f, hDip - 1.f), 4.f, 4.f), br, 1.f);
+                D2D1::RectF(1.f, 1.f, wDip - 1.f, hDip - 1.f), 6.f, 6.f), br, 1.f);
         }
         EndCanvas(draw.hdc, 0, 0, widthPx, heightPx);
         return CDRF_SKIPDEFAULT;
     }
 
-    FillRect(draw.hdc, &bounds, panel.background);
+    FillRect(draw.hdc, &bounds, panel.listBrush ? panel.listBrush : panel.background);
     return CDRF_SKIPDEFAULT;
 }
 
 D2D1_RECT_F ListFrameRect() {
-    if (panel.page == Page::Sound) return D2D1::RectF(12.f, 140.f, 336.f, 221.f);
-    if (panel.page == Page::Apps) return D2D1::RectF(12.f, 89.f, 336.f, 181.f);
+    if (panel.page == Page::Sound) return D2D1::RectF(16.f, 169.f, 356.f, 285.f);
     if (panel.page == Page::Search) {
-        const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, 7);
-        return D2D1::RectF(12.f, 85.f, static_cast<float>(panel.panelW - 12), 89.f + rows * 28.f + 4.f);
+        const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, SearchMaxRows);
+        return D2D1::RectF(16.f, static_cast<float>(SearchListTop),
+                           static_cast<float>(SearchWidth - 16),
+                           static_cast<float>(SearchListTop + rows * SearchRowHeight + 10));
     }
-    if (panel.page == Page::SearchSettings) return D2D1::RectF(12.f, 87.f, 336.f, 179.f);
-    return D2D1::RectF(12.f, 92.f, 336.f, 184.f);
+    if (panel.page == Page::SearchSettings) return D2D1::RectF(16.f, 143.f, 356.f, 249.f);
+    return D2D1::RectF(16.f, 139.f, 356.f, 255.f);
 }
 
 void PaintContainers(HDC target) {
@@ -2178,67 +3103,156 @@ void PaintContainers(HDC target) {
     const int heightPx = client.bottom - client.top;
     const bool contrast = HighContrast();
 
-    HWND list = Item(Devices);
-    const bool showList = list && IsWindowVisible(list);
-    HWND field = Item(Password);
-    bool showField = panel.promptVisible && field && IsWindowVisible(field);
-    D2D1_RECT_F fieldRect = D2D1::RectF(12.f, 74.f, 336.f, 104.f);
-    if (!showField && panel.page == Page::Search) {
-        field = Item(SearchBox);
-        showField = field && IsWindowVisible(field);
-        fieldRect = D2D1::RectF(12.f, 53.f, static_cast<float>(panel.panelW - 12), 81.f);
-    }
-    if (!showList && !showField) return;
-
-    const D2D1_RECT_F listBox = ListFrameRect();
-    if (!contrast) {
-        if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
-            auto* br = panel.canvas.brush.get();
-            if (showList) {
-                const float rad = Leopard() ? 5.f : 9.f;
-                br->SetColor(D2DColor(ChipFill(5)));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(listBox, rad, rad), br);
-                if (Glassy()) {
-                    vidro::Borda(rt, listBox, rad, 1.f, true, panel.theme == Theme::Golden ? 0.9f : 0.6f, true, 0.f);
-                } else {
-                    br->SetColor(D2D1::ColorF(1, 1, 1, Leopard() ? 0.24f : 0.14f));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                        D2D1::RectF(listBox.left + 0.5f, listBox.top + 0.5f, listBox.right - 0.5f, listBox.bottom - 0.5f),
-                        rad, rad), br, 1.f);
-                }
+    if (panel.page == Page::Overview) {
+        if (!contrast) {
+            if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
+                for (const auto& group : panel.overviewGroups)
+                    DrawOverviewGroup(rt, panel.canvas.brush.get(), group);
+                EndCanvas(target, 0, 0, widthPx, heightPx);
             }
-            if (showField) {
-                const bool focused = GetFocus() == field;
-                const float rad = ChipRadius(fieldRect.bottom - fieldRect.top);
-                br->SetColor(D2DColor(ChipFill(8)));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(fieldRect, rad, rad), br);
-                if (focused) {
-                    br->SetColor(Leopard() ? D2D1::ColorF(0.33f, 0.60f, 1.f, 1.f) : D2D1::ColorF(1, 1, 1, 0.85f));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                        D2D1::RectF(fieldRect.left + 0.75f, fieldRect.top + 0.75f, fieldRect.right - 0.75f, fieldRect.bottom - 0.75f), rad, rad), br, 1.5f);
-                } else if (Glassy()) {
-                    vidro::Borda(rt, fieldRect, rad, 1.f, true, panel.theme == Theme::Golden ? 0.9f : 0.6f, true, 0.f);
-                } else {
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.25f));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(
-                        D2D1::RectF(fieldRect.left + 0.5f, fieldRect.top + 0.5f, fieldRect.right - 0.5f, fieldRect.bottom - 0.5f), rad, rad), br, 1.f);
+        }
+        return;
+    }
+
+    if (contrast) {
+        if (panel.page == Page::Layout) return;
+        HWND list = Item(Devices);
+        if (list && IsWindowVisible(list)) {
+            const auto r = ListFrameRect();
+            RECT box{ Px(static_cast<int>(r.left)), Px(static_cast<int>(r.top)),
+                      Px(static_cast<int>(r.right)), Px(static_cast<int>(r.bottom)) };
+            FrameRect(target, &box, GetSysColorBrush(COLOR_WINDOWFRAME));
+        }
+        HWND field = panel.promptVisible ? Item(Password) : (panel.page == Page::Search ? Item(SearchBox) : nullptr);
+        if (field && IsWindowVisible(field)) {
+            const bool focused = GetFocus() == field;
+            RECT box = panel.page == Page::Search
+                ? RECT{ Px(16), Px(SearchFieldTop), Px(SearchWidth - 16), Px(SearchFieldTop + SearchFieldHeight) }
+                : RECT{ Px(28), Px(96), Px(344), Px(130) };
+            FrameRect(target, &box, GetSysColorBrush(focused ? COLOR_HIGHLIGHT : COLOR_WINDOWFRAME));
+        }
+        return;
+    }
+
+    if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
+        auto* br = panel.canvas.brush.get();
+        const float wDip = Dip(widthPx);
+        const float cardRad = CardRadius();
+
+        // Shared inner-page header hairline divider
+        br->SetColor(D2D1::ColorF(1, 1, 1, Leopard() ? 0.16f : 0.09f));
+        rt->DrawLine(D2D1::Point2F(16.f, HeaderDividerY + 0.5f), D2D1::Point2F(wDip - 16.f, HeaderDividerY + 0.5f), br, 1.f);
+
+        if (panel.page == Page::Layout) {
+            auto zone = [&](bool header, float y, float height) {
+                const auto rect = D2D1::RectF(16.f, y, 356.f, y + height);
+                const bool targetZone = panel.drag && panel.drag->drop && panel.drag->drop->header == header;
+                DrawCard(rt, br, rect, cardRad, CardFillPct, 0.15f, targetZone && panel.drag->drop->allowed);
+                if (header) {
+                    const float slotRad = Leopard() ? 5.f : 9.f;
+                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+                    for (std::size_t slot = Layout().header.size(); slot < ButtonLayout::MaxHeader; ++slot) {
+                        const float sx = static_cast<float>(LayoutX + slot * LayoutColumn);
+                        const float sy = static_cast<float>(HeaderY);
+                        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                            D2D1::RectF(sx + 0.5f, sy + 0.5f, sx + LayoutColumn - 4.5f, sy + LayoutRow - 4.5f),
+                            slotRad, slotRad), br, 1.f);
+                    }
                 }
+                if (!targetZone || !panel.drag->drop->allowed) return;
+                const auto index = panel.drag->drop->index;
+                const auto& list = header ? Layout().header : Layout().controls;
+                const bool rowEnd = index > 0 && index == list.size() && index % GridColumns == 0;
+                const auto row = rowEnd ? index / GridColumns - 1 : index / GridColumns;
+                const auto col = rowEnd ? GridColumns : index % GridColumns;
+                const float x = LayoutX + col * LayoutColumn - 2.f;
+                const float top = (header ? HeaderY : ControlsY) + row * LayoutRow;
+                br->SetColor(D2D1::ColorF(0.45f, 0.72f, 1.f, 0.92f));
+                rt->DrawLine(D2D1::Point2F(x, top + 4.f), D2D1::Point2F(x, top + LayoutRow - 8.f), br, 2.f);
+            };
+            zone(true, 78.f, 52.f);
+            zone(false, 154.f, LayoutControlRows() * static_cast<float>(LayoutRow) + 8.f);
+            EndCanvas(target, 0, 0, widthPx, heightPx);
+            return;
+        }
+
+        if (panel.promptVisible) {
+            const float promptBottom = panel.promptHasInput ? 228.f : 154.f;
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, promptBottom), cardRad, CardFillPct, 0.15f, false);
+            DrawIconBadge(rt, br, D2D1::RectF(28.f, 70.f, 48.f, 90.f),
+                          D2D1::ColorF(AccentBlue().r, AccentBlue().g, AccentBlue().b, 0.22f),
+                          panel.promptHasInput ? LockIconPath : ButtonPath(BluetoothTab), 0,
+                          AccentBlue(), 6.f);
+            if (panel.canvas.tfRowTitle) {
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(),
+                            panel.promptHasInput ? L"Security verification" : L"Device confirmation",
+                            D2D1::RectF(56.f, 70.f, 340.f, 90.f), D2DColor(Foreground));
+            }
+            if (panel.promptHasInput) {
+                HWND field = Item(Password);
+                const bool focused = field && GetFocus() == field;
+                const D2D1_RECT_F fieldRect = D2D1::RectF(28.f, 96.f, 344.f, 130.f);
+                const float fRad = Leopard() ? 5.f : 9.f;
+                br->SetColor(D2DColor(ChipFill(8)));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(fieldRect, fRad, fRad), br);
+                br->SetColor(focused ? (Leopard() ? AccentBlue() : D2D1::ColorF(1, 1, 1, 0.85f))
+                                     : D2D1::ColorF(1, 1, 1, 0.20f));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(fieldRect.left + 0.5f, fieldRect.top + 0.5f, fieldRect.right - 0.5f, fieldRect.bottom - 0.5f),
+                    fRad, fRad), br, focused ? 1.5f : 1.f);
             }
             EndCanvas(target, 0, 0, widthPx, heightPx);
             return;
         }
-    }
 
-    if (showList) {
-        RECT box{ Px(static_cast<int>(listBox.left)), Px(static_cast<int>(listBox.top)),
-                  Px(static_cast<int>(listBox.right)), Px(static_cast<int>(listBox.bottom)) };
-        FrameRect(target, &box, GetSysColorBrush(COLOR_WINDOWFRAME));
-    }
-    if (showField) {
-        const bool focused = GetFocus() == field;
-        RECT box{ Px(static_cast<int>(fieldRect.left)), Px(static_cast<int>(fieldRect.top)),
-                  Px(static_cast<int>(fieldRect.right)), Px(static_cast<int>(fieldRect.bottom)) };
-        FrameRect(target, &box, GetSysColorBrush(focused ? COLOR_HIGHLIGHT : COLOR_WINDOWFRAME));
+        if (panel.page == Page::Sound) {
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, 144.f), cardRad, CardFillPct, 0.15f, false);
+            if (panel.canvas.tfRowTitle) {
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), L"Output volume",
+                            D2D1::RectF(28.f, 70.f, 190.f, 90.f), D2DColor(Foreground));
+            }
+            br->SetColor(panel.audio.muted ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(1, 1, 1, 0.82f));
+            DrawSvgIcon(rt, br, ButtonPath(SoundTab), D2D1::RectF(28.f, 107.f, 48.f, 127.f),
+                        panel.canvas.factory.get(), panel.canvas.icons, 16.f, 1.9f);
+        } else if (panel.page == Page::Display) {
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, 150.f), cardRad, CardFillPct, 0.15f, false);
+            if (panel.canvas.tfRowTitle) {
+                panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), L"Display brightness",
+                            D2D1::RectF(28.f, 72.f, 250.f, 92.f), D2DColor(Foreground));
+            }
+            br->SetColor(panel.brightness ? D2D1::ColorF(1, 1, 1, 0.85f) : D2D1::ColorF(1, 1, 1, 0.35f));
+            DrawSvgIcon(rt, br, SunIconPath, D2D1::RectF(28.f, 108.f, 48.f, 128.f),
+                        panel.canvas.factory.get(), panel.canvas.icons, 17.f, 1.9f);
+        } else if (panel.page == Page::Notch) {
+            DrawCard(rt, br, D2D1::RectF(16.f, 78.f, 356.f, 120.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 146.f, 356.f, 278.f), cardRad, CardFillPct, 0.15f, false);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f));
+            rt->DrawLine(D2D1::Point2F(56.f, 191.5f), D2D1::Point2F(344.f, 191.5f), br, 1.f);
+            rt->DrawLine(D2D1::Point2F(56.f, 232.5f), D2D1::Point2F(344.f, 232.5f), br, 1.f);
+        } else if (panel.page == Page::SearchSettings) {
+            DrawCard(rt, br, D2D1::RectF(16.f, 78.f, 356.f, 118.f), cardRad, CardFillPct, 0.15f, false);
+        } else if (panel.page == Page::Search) {
+            HWND field = Item(SearchBox);
+            const bool focused = field && GetFocus() == field;
+            const D2D1_RECT_F fieldRect = D2D1::RectF(16.f, static_cast<float>(SearchFieldTop),
+                                                      static_cast<float>(SearchWidth - 16),
+                                                      static_cast<float>(SearchFieldTop + SearchFieldHeight));
+            const float fRad = ChipRadius(SearchFieldHeight);
+            DrawCard(rt, br, fieldRect, fRad, 8, focused ? 0.45f : 0.18f, focused);
+            br->SetColor(focused ? D2D1::ColorF(1, 1, 1, 0.90f) : D2DColor(Secondary));
+            DrawSvgIcon(rt, br, ButtonPath(SearchTab), D2D1::RectF(26.f, SearchFieldTop + 9.f, 46.f, SearchFieldTop + 29.f),
+                        panel.canvas.factory.get(), panel.canvas.icons, 15.f, 2.f);
+        }
+
+        HWND list = Item(Devices);
+        if (list && IsWindowVisible(list)) {
+            DrawCard(rt, br, ListFrameRect(), cardRad, CardFillPct, 0.15f, false);
+        }
+
+        EndCanvas(target, 0, 0, widthPx, heightPx);
     }
 }
 
@@ -2246,12 +3260,15 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_TIMER: if (panel.active && (w == UpdateTimer || w == SearchTimer)) Tick(); return 0;
     case TaskDoneMsg: if (panel.active) Tick(); return 0;
+    case AnimFrameMsg: ui::FrameAck(window, AnimFrameMsg); StepAnimations(); return 0;
     case WM_COMMAND: Command(LOWORD(w), HIWORD(w)); return 0;
     case WM_HSCROLL: ChangeLevel(w, reinterpret_cast<HWND>(l)); return 0;
     case WM_MEASUREITEM: {
         auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(l);
         if (measure->CtlID == Devices) {
-            measure->itemHeight = Px(panel.page == Page::Sound ? 25 : 28);
+            const int h = panel.page == Page::Search ? SearchRowHeight
+                : panel.page == Page::SearchSettings ? 32 : 35;
+            measure->itemHeight = Px(h);
             return TRUE;
         }
         break;
@@ -2259,6 +3276,11 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_DRAWITEM: return DrawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
     case WM_NOTIFY: {
         const auto& notify = *reinterpret_cast<const NMHDR*>(l);
+        if (notify.hwndFrom == panel.tooltip && notify.code == TTN_GETDISPINFOW) {
+            auto& tip = *reinterpret_cast<NMTTDISPINFOW*>(l);
+            GetWindowTextW(reinterpret_cast<HWND>(notify.idFrom), tip.szText, static_cast<int>(std::size(tip.szText)));
+            return 0;
+        }
         if (notify.idFrom == Level && notify.code == NM_CUSTOMDRAW)
             return DrawSlider(*reinterpret_cast<const NMCUSTOMDRAW*>(l));
         break;
@@ -2277,10 +3299,16 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
         }
         if (message == WM_CTLCOLORLISTBOX) {
             SetTextColor(dc, Foreground);
-            SetBkColor(dc, ChipFill(5));
+            SetBkColor(dc, ChipFill(CardFillPct));
             return reinterpret_cast<LRESULT>(panel.listBrush ? panel.listBrush : panel.background);
         }
-        SetTextColor(dc, item == panel.status || item == panel.summary || item == panel.percent ? Secondary : Foreground);
+        if (item == panel.percent) {
+            SetTextColor(dc, Foreground);
+            SetBkColor(dc, ChipFill(CardFillPct));
+            return reinterpret_cast<LRESULT>(panel.listBrush ? panel.listBrush : panel.background);
+        }
+        const bool isSection = std::find(panel.sectionLabels.begin(), panel.sectionLabels.end(), item) != panel.sectionLabels.end();
+        SetTextColor(dc, (item == panel.status || item == panel.summary || isSection) ? Secondary : Foreground);
         SetBkColor(dc, panel.surface);
         return reinterpret_cast<LRESULT>(panel.background);
     }
@@ -2303,6 +3331,7 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_CLOSE: ilha::CloseQuickControls(); return 0;
     case WM_DESTROY:
+        StopAnimClock();
         ReleaseCanvas();
         if (panel.background) { DeleteObject(panel.background); panel.background = nullptr; }
         if (panel.fieldBrush) { DeleteObject(panel.fieldBrush); panel.fieldBrush = nullptr; }
@@ -2311,6 +3340,8 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
         if (panel.heading) { DeleteObject(panel.heading); panel.heading = nullptr; }
         if (panel.support) { DeleteObject(panel.support); panel.support = nullptr; }
         if (panel.icons) { DeleteObject(panel.icons); panel.icons = nullptr; }
+        if (panel.sectionFont) { DeleteObject(panel.sectionFont); panel.sectionFont = nullptr; }
+        if (panel.percentFont) { DeleteObject(panel.percentFont); panel.percentFont = nullptr; }
         return 0;
     case WM_DPICHANGED: return 0; // Repositioned against the notch's DPI and monitor.
     }
@@ -2351,19 +3382,28 @@ void RebuildFonts(UINT dpi, Theme theme) {
     if (panel.heading) DeleteObject(panel.heading);
     if (panel.support) DeleteObject(panel.support);
     if (panel.icons) DeleteObject(panel.icons);
+    if (panel.sectionFont) DeleteObject(panel.sectionFont);
+    if (panel.percentFont) DeleteObject(panel.percentFont);
     panel.dpi = dpi;
     panel.theme = theme;
     const bool leopard = theme == Theme::Leopard;
     const auto family = leopard ? L"Lucida Sans Unicode" : ui::family.c_str();
     panel.font = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
-    panel.heading = CreateFontW(-Px(14), 0, 0, 0, leopard ? FW_BOLD : FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
+    panel.heading = CreateFontW(-Px(15), 0, 0, 0, leopard ? FW_BOLD : FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
     panel.support = CreateFontW(-Px(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
     panel.icons = CreateFontW(-Px(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, ui::iconFamily.c_str());
+    panel.sectionFont = CreateFontW(-Px(11), 0, 0, 0, leopard ? FW_BOLD : FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
+    panel.percentFont = CreateFontW(-Px(13), 0, 0, 0, leopard ? FW_BOLD : FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, family);
 
     panel.canvas.tfBody = CreateFormat(12.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
     panel.canvas.tfChip = CreateFormat(12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     panel.canvas.tfSupport = CreateFormat(11.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-    panel.canvas.tfIcon = CreateFormat(13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    panel.canvas.tfIcon = CreateFormat(13.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    panel.canvas.tfTile = CreateFormat(10.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    panel.canvas.tfRowTitle = CreateFormat(12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    panel.canvas.tfRowSub = CreateFormat(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    panel.canvas.tfBadge = CreateFormat(10.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    panel.canvas.tfSection = CreateFormat(11.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
 }
 
 void RebuildBrushes(COLORREF surface) {
@@ -2373,7 +3413,7 @@ void RebuildBrushes(COLORREF surface) {
     panel.surface = surface;
     panel.background = CreateSolidBrush(surface);
     panel.fieldBrush = CreateSolidBrush(ChipFill(8));
-    panel.listBrush = CreateSolidBrush(ChipFill(5));
+    panel.listBrush = CreateSolidBrush(ChipFill(CardFillPct));
 }
 
 bool EnsureWindow(HWND owner) {
@@ -2389,7 +3429,13 @@ bool EnsureWindow(HWND owner) {
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     panel.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT | WS_EX_LAYERED, ClassName, L"Notch Quick Controls",
         WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0, owner, nullptr, instance, nullptr);
-    if (panel.window) SetLayeredWindowAttributes(panel.window, 0, 255, LWA_ALPHA);
+    if (panel.window) {
+        SetLayeredWindowAttributes(panel.window, 0, 255, LWA_ALPHA);
+        panel.tooltip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+            panel.window, nullptr, instance, nullptr);
+        if (panel.tooltip) SendMessageW(panel.tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    }
     return panel.window != nullptr;
 }
 }
@@ -2406,8 +3452,64 @@ void Warm(HWND owner) {
 }
 
 PanelSize DesiredSize() {
-    if (!panel.active && panel.requestedSearch) return { SearchWidth, 356 };
+    if (!panel.active && panel.requestedPage)
+        return PageDimensions(*panel.requestedPage);
     return { panel.panelW, panel.panelH };
+}
+
+const std::vector<Action>& HeaderActions() { return Layout().header; }
+
+void DrawHeaderIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, Action action, D2D1_RECT_F box,
+                    bool lyricsEnabled) {
+    static winrt::com_ptr<ID2D1Factory> factory;
+    static IconCache cache;
+    winrt::com_ptr<ID2D1Factory> current;
+    target->GetFactory(current.put());
+    if (current.get() != factory.get()) {
+        cache = {};
+        factory = std::move(current);
+    }
+    box.top -= 2;
+    box.bottom += 2;
+    DrawSvgIcon(target, brush, ButtonPath(Info(action).id, lyricsEnabled), box, factory.get(), cache);
+}
+
+bool ActionAvailable(Action action) {
+    return (action != Action::Previous && action != Action::Play && action != Action::Next) || ilha::MediaAvailable();
+}
+
+static void OpenPage(Page page) {
+    if (!panel.active) panel.requestedPage = page;
+    ilha::OpenQuickControls();
+    if (panel.active && panel.page != page) SetupPage(page);
+}
+
+void CustomizeButtons() { OpenPage(Page::Layout); }
+
+void InvokeHeaderAction(Action action) {
+    using A = Action;
+    switch (action) {
+    case A::Home: ilha::OpenQuickHome(); break;
+    case A::Timer: ilha::OpenQuickTimer(); break;
+    case A::Clipboard: ilha::OpenQuickClipboard(); break;
+    case A::Shelf: ilha::OpenQuickShelf(); break;
+    case A::System: ilha::OpenQuickSystem(); break;
+    case A::Wifi: OpenPage(Page::Wifi); break;
+    case A::Bluetooth: OpenPage(Page::Bluetooth); break;
+    case A::Hotspot:
+        OpenPage(Page::Overview);
+        panel.toggleHotspotPending = true;
+        break;
+    case A::Sound: OpenPage(Page::Sound); break;
+    case A::Display: OpenPage(Page::Display); break;
+    case A::Search: ilha::OpenQuickSearch(); break;
+    case A::Notch: OpenPage(Page::Notch); break;
+    case A::Previous: ilha::QuickPlayback(3); break;
+    case A::Play: ilha::QuickPlayback(1); break;
+    case A::Next: ilha::QuickPlayback(2); break;
+    case A::Lyrics: ToggleLyrics(); break;
+    default: break;
+    }
 }
 
 void OpenSearch(HWND owner) {
@@ -2415,7 +3517,7 @@ void OpenSearch(HWND owner) {
     panel.focusSearchPending = true;
     panel.searchDirectMode = true;
     if (!panel.active) {
-        panel.requestedSearch = true;
+        panel.requestedPage = Page::Search;
     } else {
         if (panel.page != Page::Search) SetupPage(Page::Search);
         if (IsWindowVisible(panel.window) && panel.alpha > 0) {
@@ -2439,24 +3541,25 @@ void Show(HWND owner, float offset, COLORREF surface, Theme theme,
     const bool themeChanged = theme != panel.theme;
     const bool leopardChanged = (theme == Theme::Leopard) != Leopard();
     if (!panel.active || dpi != panel.dpi || leopardChanged) {
-        const Page restore = panel.requestedSearch ? Page::Search : (panel.active ? panel.page : Page::Overview);
-        panel.requestedSearch = false;
+        const Page restore = panel.requestedPage.value_or(panel.active ? panel.page : Page::Overview);
+        panel.requestedPage.reset();
         if (!panel.font || dpi != panel.dpi || leopardChanged) RebuildFonts(dpi, theme);
         else panel.theme = theme;
+        const bool firstOpen = !panel.active;
         panel.active = true;
+        panel.suppressPageFade = firstOpen;
         SetupPage(restore);
+        panel.suppressPageFade = false;
         SetTimer(panel.window, UpdateTimer, 100, nullptr);
         Tick();
     } else if (themeChanged || surfaceChanged) {
         panel.theme = theme;
+        UpdateNotchHeader();
         RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
-    const BYTE targetAlpha = static_cast<BYTE>(std::lround(std::clamp(opacity, 0.f, 1.f) * 255.f));
-    if (targetAlpha != panel.alpha) {
-        panel.alpha = targetAlpha;
-        SetLayeredWindowAttributes(panel.window, 0, panel.alpha, LWA_ALPHA);
-    }
+    panel.outerOpacity = opacity;
+    SyncAlpha();
 
     RECT bounds{};
     GetWindowRect(owner, &bounds);
@@ -2475,11 +3578,42 @@ void Show(HWND owner, float offset, COLORREF surface, Theme theme,
         const int right = std::max(left, Px(panel.panelW) - insetX);
         const int bottom = std::clamp(static_cast<int>(std::floor(clipHeight * dpi / 96.f)), 0, Px(panel.panelH));
         const int arc = std::max(0, static_cast<int>(std::lround(2.f * cornerRadius * dpi / 96.f)));
-        SetWindowRgn(panel.window, CreateRoundRectRgn(left, -Px(24), right + 1, bottom + 1, arc, arc), TRUE);
-        panel.clipped = true;
+        const RECT nextRect{ left, -Px(24), right + 1, bottom + 1 };
+        if (!panel.clipped || !EqualRect(&panel.clipRgnRect, &nextRect) || panel.clipRgnArc != arc) {
+            HRGN prevRgn = CreateRectRgn(0, 0, 0, 0);
+            const int hasPrev = prevRgn ? GetWindowRgn(panel.window, prevRgn) : ERROR;
+            panel.clipRgnRect = nextRect;
+            panel.clipRgnArc = arc;
+            SetWindowRgn(panel.window, CreateRoundRectRgn(nextRect.left, nextRect.top, nextRect.right, nextRect.bottom, arc, arc), FALSE);
+            panel.clipped = true;
+            if (prevRgn) {
+                if (hasPrev != ERROR) {
+                    if (HRGN dirty = CreateRoundRectRgn(nextRect.left, nextRect.top, nextRect.right, nextRect.bottom, arc, arc)) {
+                        if (CombineRgn(dirty, dirty, prevRgn, RGN_DIFF) != NULLREGION)
+                            RedrawWindow(panel.window, nullptr, dirty, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                        DeleteObject(dirty);
+                    }
+                }
+                DeleteObject(prevRgn);
+            }
+        }
     } else if (panel.clipped) {
-        SetWindowRgn(panel.window, nullptr, TRUE);
+        HRGN prevRgn = CreateRectRgn(0, 0, 0, 0);
+        const int hasPrev = prevRgn ? GetWindowRgn(panel.window, prevRgn) : ERROR;
+        SetWindowRgn(panel.window, nullptr, FALSE);
         panel.clipped = false;
+        panel.clipRgnRect = {};
+        panel.clipRgnArc = -1;
+        if (prevRgn) {
+            RECT client{};
+            GetClientRect(panel.window, &client);
+            if (HRGN dirty = CreateRectRgnIndirect(&client)) {
+                if (hasPrev == ERROR || CombineRgn(dirty, dirty, prevRgn, RGN_DIFF) != NULLREGION)
+                    RedrawWindow(panel.window, nullptr, dirty, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                DeleteObject(dirty);
+            }
+            DeleteObject(prevRgn);
+        }
     }
 
     if (panel.focusSearchPending && panel.page == Page::Search && panel.alpha > 0 && IsWindowVisible(panel.window)) {
@@ -2493,16 +3627,29 @@ void Show(HWND owner, float offset, COLORREF surface, Theme theme,
 }
 
 void Suspend() {
+    StopAnimClock();
+    if (panel.tooltip) SendMessageW(panel.tooltip, TTM_POP, 0, 0);
     if (panel.active && panel.window && IsWindowVisible(panel.window))
         ShowWindow(panel.window, SW_HIDE);
 }
 
 void Hide() {
     if (!panel.active) return;
+    StopAnimClock();
     panel.active = false;
-    panel.panelW = PanelWidth;
-    panel.panelH = PanelHeight;
-    panel.requestedSearch = false;
+    panel.suppressPageFade = true;
+    panel.pageFadeStart = 0;
+    panel.outerOpacity = 1.f;
+    panel.pageAlphaFactor = 1.f;
+    panel.controlAnims.clear();
+    panel.rowAnims.clear();
+    panel.clipRgnRect = {};
+    panel.clipRgnArc = -1;
+    panel.panelW = OverviewWidth;
+    panel.panelH = OverviewHeight;
+    panel.requestedPage.reset();
+    panel.toggleHotspotPending = false;
+    FinishLayoutDrag();
     panel.focusSearchPending = false;
     panel.searchDirectMode = false;
     panel.capturingHotkey = false;
@@ -2513,18 +3660,18 @@ void Hide() {
     panel.hotspot = {};
     panel.statusHoldUntil = 0;
     panel.remember = false;
+    panel.promptHasInput = false;
     if (panel.clipped) {
         SetWindowRgn(panel.window, nullptr, FALSE);
         panel.clipped = false;
     }
+    if (panel.tooltip) SendMessageW(panel.tooltip, TTM_POP, 0, 0);
     ShowWindow(panel.window, SW_HIDE);
     KillTimer(panel.window, UpdateTimer);
     KillTimer(panel.window, SearchTimer);
     panel.wifi.rows.clear(); panel.wifi.rows.shrink_to_fit();
     panel.bluetooth.clear(); panel.bluetooth.shrink_to_fit();
     panel.outputs.clear(); panel.outputs.shrink_to_fit();
-    panel.apps.clear(); panel.apps.shrink_to_fit();
-    panel.filteredApps.clear(); panel.filteredApps.shrink_to_fit();
     panel.searchItems.clear(); panel.searchItems.shrink_to_fit();
     panel.fileItems.clear(); panel.fileItems.shrink_to_fit();
     panel.browsers.clear(); panel.browsers.shrink_to_fit();
@@ -2537,7 +3684,7 @@ void Hide() {
 
 bool InUse() {
     if (!panel.active || (!IsWindowVisible(panel.window) && !Busy())) return false;
-    if (Busy() || panel.promptVisible || panel.modalOpen) return true;
+    if (Busy() || panel.promptVisible || panel.modalOpen || panel.page == Page::Layout) return true;
     if (HWND fg = GetForegroundWindow(); fg && GetWindow(fg, GW_OWNER) == panel.window) return true;
     POINT cursor{};
     RECT bounds{};
@@ -2555,6 +3702,33 @@ bool Translate(MSG& message) {
     if (!panel.active || (message.hwnd != panel.window && !IsChild(panel.window, message.hwnd))) return false;
     if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN || message.message == WM_CHAR)
         ilha::TouchQuickControls();
+    if (panel.page == Page::Layout && message.message == WM_KEYDOWN) {
+        if (message.wParam == VK_ESCAPE && panel.drag) {
+            FinishLayoutDrag();
+            return true;
+        }
+        const int id = GetDlgCtrlID(GetFocus()) - LayoutFirst;
+        if (id >= 0 && static_cast<std::size_t>(id) < Actions.size() && GetKeyState(VK_CONTROL) < 0 &&
+            (message.wParam == VK_LEFT || message.wParam == VK_RIGHT || message.wParam == VK_UP || message.wParam == VK_DOWN)) {
+            const auto action = static_cast<Action>(id);
+            const auto& layout = Layout();
+            auto inHeader = std::find(layout.header.begin(), layout.header.end(), action);
+            const bool header = inHeader != layout.header.end();
+            const auto& list = header ? layout.header : layout.controls;
+            const auto index = static_cast<std::size_t>(std::find(list.begin(), list.end(), action) - list.begin());
+            if (message.wParam == VK_UP && !header) {
+                if (layout.header.size() < ButtonLayout::MaxHeader) MoveLayoutAction(action, true, layout.header.size());
+                else Status(L"The header holds up to six movable buttons.");
+            } else if (message.wParam == VK_DOWN && header) {
+                MoveLayoutAction(action, false, layout.controls.size());
+            } else if (message.wParam == VK_LEFT && index > 0) {
+                MoveLayoutAction(action, header, index - 1);
+            } else if (message.wParam == VK_RIGHT && index + 1 < list.size()) {
+                MoveLayoutAction(action, header, index + 2);
+            }
+            return true;
+        }
+    }
     if (panel.page == Page::SearchSettings && panel.capturingHotkey &&
         (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)) {
         const UINT vk = static_cast<UINT>(message.wParam);

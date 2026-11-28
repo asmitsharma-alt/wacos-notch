@@ -1,6 +1,6 @@
 # WacOS Notch for Windows
 
-WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Spotlight-style Search**, **Running App Manager**, and **Live Lyrics** to Windows 11 as a lightweight, standalone native Win32 / Direct2D / DirectComposition application (`~10 MB` idle private working set, software WARP rendering with automatic GPU memory trimming when hidden).
+WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Spotlight-style Search**, and **Live Lyrics** to Windows 11 as a lightweight, standalone native Win32 / Direct2D / DirectComposition application (`~10 MB` idle private working set, software WARP rendering with automatic GPU memory trimming when hidden).
 
 <p align="center">
   <img src="docs/notch.png" alt="Expanded WacOS Notch media player with album art, synced lyric line, seek bar, playback buttons, and audio visualizer" width="440">
@@ -16,7 +16,7 @@ WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Sp
 - [Dynamic Island Overview & Tabs](#dynamic-island-overview--tabs)
   - [Compact Modes, HUDs & Privacy Dots](#compact-modes-huds--privacy-dots)
   - [Expanded Island Tabs & Buttons](#expanded-island-tabs--buttons)
-  - [Lyrics (LRCLIB)](#lyrics-lrclib)
+  - [Live lyrics](#live-lyrics)
 - [Quick Controls — Every Page & Button](#quick-controls--every-page--button)
 - [Quick Search & Terminal Actions](#quick-search--terminal-actions)
   - [Web & AI Shortcuts (`yt`, `gpt`, `opus`, …)](#web--ai-shortcuts-yt-gpt-opus-)
@@ -35,13 +35,13 @@ WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Sp
 
 Download and run **`WacOSNotch-Setup-x64.exe`** ([Latest release](https://github.com/asmitsharma-alt/wacos-notch/releases/latest)).
 
-WacOS Notch ships with a **custom-built native Direct2D installer and uninstaller** styled to match the Dynamic Island UI. It performs a per-user install under `%LOCALAPPDATA%\Programs\WacOS Notch` with **no administrator UAC prompt required**, registers cleanly in **Windows Settings → Apps → Installed apps → WacOS Notch**, and safely closes any running `WacOSNotch.exe` instance before updating or removing files.
+WacOS Notch ships with a **native Direct2D installer and uninstaller**. It installs for the current user under `%LOCALAPPDATA%\Programs\WacOS Notch` by default and registers in **Windows Settings → Apps → Installed apps → WacOS Notch**. Setup closes the running app from the selected installation folder before replacing or removing files.
 
 ### Installer Screens
 
 | Screen | Controls & Behavior | Preview |
 | --- | --- | --- |
-| **Ready to Install** | Shows default install folder (`%LOCALAPPDATA%\Programs\WacOS Notch`, per-user, ~1.2 MB). Buttons: **Install**, **Customize**, **View MIT License**, plus window **Minimize** (`–`) and **Close** (`×`). | <img src="docs/installer-ready.png" alt="Custom Direct2D installer ready screen with Install, Customize, and View MIT License" width="380"> |
+| **Ready to Install** | Shows the destination for your Windows account. Buttons include **Install**, **Customize**, **View MIT License**, **Minimize** (`–`), and **Close** (`×`). | <img src="docs/installer-ready.png" alt="Custom Direct2D installer ready screen with Install, Customize, and View MIT License" width="380"> |
 | **Customize Drawer** | Smoothly expands inline below the action row (`Hide options` collapses it). Includes: **Browse…** folder picker and checkboxes for **Start WacOS Notch automatically with Windows**, **Add Start Menu shortcut**, and **Launch WacOS Notch when finished**. | <img src="docs/installer-customize.png" alt="Expanded Customize drawer showing Install folder picker and three option checkboxes" width="380"> |
 | **MIT License Viewer** | Built-in scrollable monospace MIT License viewer (`View MIT License` link) with **Back** button and `Esc` support. | <img src="docs/installer-license.png" alt="Built-in MIT License viewer with scrollable license text and Back button" width="380"> |
 | **Install Complete** | Live Direct2D progress bar transitions to **All set** with **Launch WacOS Notch** and **Done** buttons. | <img src="docs/installer-done.png" alt="Installer completion screen with Launch WacOS Notch and Done buttons" width="380"> |
@@ -53,7 +53,7 @@ WacOS Notch ships with a **custom-built native Direct2D installer and uninstalle
 | Flag | Description |
 | --- | --- |
 | `--silent`, `/SILENT`, `/VERYSILENT` | Run headlessly without showing UI windows. |
-| `--dir=<path>`, `/dir=<path>` | Override the target installation folder. |
+| `--dir=<path>`, `/dir=<path>` | Choose the folder for a fresh installation. Uninstall first to move an existing installation. |
 | `--uninstall`, `/uninstall` | Launch directly into uninstall mode (or silent uninstall when paired with `/VERYSILENT`). |
 | `--delete-data` | Also remove `%LOCALAPPDATA%\StandaloneWacOSNotch` (settings and shelf state) during uninstall. |
 
@@ -67,7 +67,7 @@ The Dynamic Island docks cleanly at the top-center of your primary display in on
 
 Even when collapsed, the compact island reacts live to Windows activity:
 
-- **Now Playing Pill** — Displays album art thumbnail, animated album-tinted audio equalizer bars, and optional live synced lyric line (`Show lyrics (LRCLIB)`). Auto-widens smoothly to fit the current lyric.
+- **Now Playing Pill** — Displays album art, album-tinted audio bars, and an optional live lyric line with progressive highlighting when word or syllable timing is available. Auto-widens to fit the lyrics.
 - **Timer Pill** — Displays a compact live countdown ring/clock while a timer is running.
 - **Transient HUD Overlays** — Briefly animates volume/mute changes (`Show volume`), **Caps Lock** state toggles, and **AC power / low battery** alerts (20%, 10%, 5%).
 - **Peek Activity Cards** — Surfaces newly finished browser downloads (click to open Explorer with the file selected), countdown completion alerts, and Windows toast notifications (`Show Windows notifications`, depending on Windows desktop notification access).
@@ -87,30 +87,31 @@ Click the compact notch (or enable **Open on hover**) to open the expanded islan
 | **System Monitor** | Real-time sparkline telemetry cards for **CPU (`%`)**, **Memory (`%`)**, and **Network throughput** (**`↓` download / `↑` upload in KB/s**). | <img src="docs/notch-stats.png" alt="System Monitor tab with CPU, Memory, and Network sparklines" width="420"> |
 | **Quick Controls** | Compact control-center launcher embedded inside the expanded notch (full breakdown below). | <img src="docs/notch-quick-controls.png" alt="Quick Controls tab embedded in expanded notch" width="380"> |
 
-### Lyrics (LRCLIB)
+### Live lyrics
 
-- Powered by [LRCLIB](https://lrclib.net/docs) ([source](https://github.com/tranxuanthang/lrclib)). Queries use the active Windows SMTC media session's title, artist, album, and duration, with in-memory caching so tracks never re-fetch while active.
+- [Better Lyrics](https://docs.betterlyrics.org/docs/providers), [Unison](https://unison.betterlyrics.org), [BiniLyrics](https://lyrics.binimum.org), and [LyricsPlus](https://github.com/ibratabian17/LyricsPlus) can supply word or syllable timing. [LRCLIB](https://lrclib.net/docs) runs in parallel so line-synced lyrics can appear while those providers are still loading. The notch upgrades to the first result with finer timing. It can also try the am-lyrics Genius gateway for plain text when no lyrics have appeared.
+- Set `lyrics_contact_email` under `[Notch]` in `%LOCALAPPDATA%\StandaloneWacOSNotch\settings.ini` and restart to enable [lrc.red](https://lrc.red/api), including BiniLyrics results hosted there. The provider requires a contact email in the User-Agent. The info button in expanded Home shows source links and any available contributor credit.
+- While lyrics are enabled, lookups send the playing track's title, artist, and available album and duration to the providers they query. Results are cached in memory. The native highlighting and line transitions take inspiration from [am-lyrics](https://github.com/binimum/am-lyrics).
 - Timestamped `.lrc` lines update live in both the expanded player and the compact notch. When only plain lyrics are available, hover over the lyric line inside the Home tab and scroll with the mouse wheel.
-- Toggle anytime via **Lyrics on / Lyrics off** in Quick Controls Overview or **Show lyrics (LRCLIB)** in the tray menu.
+- Toggle anytime via **Lyrics on / Lyrics off** in Quick Controls Overview or **Show lyrics** in the tray menu.
 
 ---
 
 ## Quick Controls — Every Page & Button
 
-Open **Quick Controls** from the sliders tab inside the expanded notch, from the tray menu, via Quick Search actions (`notch:wifi`, `notch:apps`, etc.), or directly via the global hotkey (opens straight to **Search**). Every sub-page is keyboard-navigable (`Esc` goes back / closes).
+Open **Quick Controls** from the sliders tab inside the expanded notch, from the tray menu, via Quick Search actions (`notch:wifi`, `notch:display`, etc.), or directly via the global hotkey (opens straight to **Search**). Every sub-page is keyboard-navigable (`Esc` goes back / closes).
+
+Select the **Customize** icon in Quick Controls or right-click the notch header. Drag icons between **Header** and **Quick Controls**, or within either section. Use **Ctrl+↑/↓** to move a focused icon between sections and **Ctrl+←/→** to reorder it. The layout saves automatically. The header holds up to six movable buttons alongside the pinned Quick Controls and Settings buttons.
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <strong>1. Overview</strong><br>
       <ul>
-        <li><strong>Search bar</strong> — Jumps straight into Spotlight Search</li>
-        <li>Row 1: <strong>Wi-Fi</strong> · <strong>Bluetooth</strong></li>
-        <li>Row 2: <strong>Hotspot on / off</strong> (one-click Mobile Hotspot toggle via Windows Tethering API)</li>
-        <li>Row 3: <strong>Sound</strong> · <strong>Display</strong> · <strong>Notch</strong></li>
-        <li>Row 4: <strong>Timer</strong> · <strong>Shelf</strong> · <strong>Apps</strong></li>
-        <li>Media strip: <strong>Previous</strong> · <strong>Play / Pause</strong> · <strong>Next</strong></li>
-        <li>Footer toggle: <strong>Lyrics on / Lyrics off</strong></li>
+        <li>Top row — <strong>Wi-Fi</strong> · <strong>Bluetooth</strong> · <strong>Hotspot</strong> · <strong>Sound</strong> · <strong>Display</strong></li>
+        <li>Middle row — <strong>Search</strong> · <strong>Notch</strong></li>
+        <li>Media row — <strong>Previous</strong> · <strong>Play / Pause</strong> · <strong>Next</strong> · <strong>Lyrics</strong></li>
+        <li>Hover over an overview icon to see its name. Inside each page, buttons display their names.</li>
       </ul>
     </td>
     <td width="50%" align="center">
@@ -241,23 +242,6 @@ Open **Quick Controls** from the sliders tab inside the expanded notch, from the
       <img src="docs/page-notch.png" alt="Notch style, Theme, Auto-hide, and Search settings page" width="360">
     </td>
   </tr>
-  <tr>
-    <td valign="top">
-      <strong>10. Running Apps &amp; Safe Cleanup</strong><br>
-      <ul>
-        <li><strong>‹ Back</strong> — Return to Overview</li>
-        <li>Filter pills: <strong>All</strong> · <strong>Windows</strong> · <strong>Background</strong></li>
-        <li><strong>Refresh</strong> — Reload running processes and live working-set RAM usage</li>
-        <li><strong>Process list</strong> — Tags processes as <code>Safe · MB</code>, <code>Kept · MB</code>, or <code>Admin · MB</code></li>
-        <li><strong>End task</strong> — Gracefully close or terminate the selected app</li>
-        <li><strong>End safe (N)</strong> — One-click RAM cleanup confirmation (<code>End safe</code>) that terminates closeable background/user apps while protecting Windows core processes, drivers, terminals, editors, and windows with unsaved-work prompts</li>
-        <li><strong>Task Manager</strong> — Launches <code>taskmgr.exe</code></li>
-      </ul>
-    </td>
-    <td align="center">
-      <img src="docs/page-apps.png" alt="Running apps list with All/Windows/Background filters, End task, End safe, and Task Manager" width="360">
-    </td>
-  </tr>
 </table>
 
 ---
@@ -294,7 +278,7 @@ Put a site/AI keyword at the **beginning** (`yt lofigirl`, `gpt explain RAII`) *
 
 Typing keywords like `wifi`, `hotspot`, `bluetooth`, `sound`, `display`, `apps`, `endsafe`, `settings`, `timer`, or `shelf` surfaces instant actions without leaving the keyboard:
 
-- **Notch Panels**: `Wi-Fi Controls`, `Bluetooth Controls`, `Sound & Audio Output`, `Display Brightness`, `Running Apps`, `End Safe Tasks`, `Search Settings & Browser`, `Notch Theme & Style`, `Timer`, `File Shelf`
+- **Notch Panels**: `Wi-Fi Controls`, `Bluetooth Controls`, `Sound & Audio Output`, `Display Brightness`, `Search Settings & Browser`, `Notch Theme & Style`, `Timer`, `File Shelf`
 - **Windows Settings & Tools**: `Windows Settings`, `Windows Wi-Fi Settings`, `Mobile Hotspot Settings`, `Windows Bluetooth Settings`, `Windows Sound Settings`, `Windows Display Settings`, `Default Apps Settings`, `Installed Apps`, `Power & Battery`, `Windows Update`, `Task Manager`, `Control Panel`
 
 ---
@@ -308,7 +292,7 @@ Typing keywords like `wifi`, `hotspot`, `bluetooth`, `sound`, `display`, `apps`,
 | **Alt+Space** *(customizable)* | Anywhere in Windows | Open / dismiss **Quick Search** (falls back to **Ctrl+Alt+Space** on first launch if `Alt+Space` is taken) |
 | **Ctrl+Alt+N** | Anywhere in Windows | **Show / hide** the Dynamic Island (resets Auto-hide timer when shown) |
 | **↑ / ↓** | Inside Quick Search box | Move result selection up/down without leaving the text cursor |
-| **Enter** | Quick Search / Prompts | Open selected item / copy math answer / submit Wi-Fi password or Bluetooth PIN / confirm `End safe` |
+| **Enter** | Quick Search / Prompts | Open selected item / copy math answer / submit Wi-Fi password or Bluetooth PIN |
 | **Enter** | Custom Installer | Trigger focused control or primary action (`Install`, `Update`, `Uninstall now`, `Launch WacOS Notch`, `Back`) |
 | **Ctrl+T** | Inside Quick Search | Open selected folder (or file’s parent folder) in **Windows Terminal / PowerShell** |
 | **Double-click** | Search / Sound / Wi-Fi / BT / Apps lists | Execute / switch audio output / connect / pair / activate |
@@ -338,7 +322,7 @@ Right-click or left-click the **WacOS Notch tray icon** (or click the **⚙ gear
 - **Theme**: `Sequoia` · `Tahoe` · `Golden Gate` · `Leopard`
 - **Open on hover** (checkbox)
 - **Auto-hide** submenu: `Off` · `10 seconds` · `20 seconds` · `Custom…` (`1–3600` seconds)
-- **Toggles**: `Show volume` · `Show Windows notifications` · `Show lyrics (LRCLIB)` · `Start with Windows`
+- **Toggles**: `Show volume` · `Show Windows notifications` · `Show lyrics` · `Start with Windows`
 - **Actions**: `Quick Search` *(shows active hotkey)* · `Quick Controls` · `Show / hide notch  Ctrl+Alt+N` · `Exit`
 
 ---
@@ -360,13 +344,14 @@ Requires **CMake 3.24+**, **Visual Studio 2022** (**Desktop development with C++
 ```powershell
 cmake -S . -B out -G "Visual Studio 17 2022" -A x64
 cmake --build out --config Release --parallel
+ctest --test-dir out -C Release --output-on-failure
 ```
 
 Build outputs:
 - Application binary: `.\out\Release\WacOSNotch.exe`
 - Custom self-extracting installer/uninstaller: `.\out\installer\WacOSNotch-Setup-x64.exe`
 
-*(Under the hood, CMake builds `payload_packer.exe`, compresses `WacOSNotch.exe` and `LICENSE` into a payload resource using Windows Compression API `COMPRESS_ALGORITHM_LZMS` via `pack_installer_payload`, and embeds it into `WacOSNotchSetup`.)*
+CMake uses `payload_packer.exe` to compress `WacOSNotch.exe` and `LICENSE` into an LZMS resource for the selected build configuration. CTest checks button layouts, Search, and the installer lifecycle. The installer test uses a temporary directory and a dedicated registry key.
 
 ---
 
@@ -387,11 +372,10 @@ Build outputs:
 | `src/standalone.cpp` | Entry point, system tray & popup menus, global hotkeys (`Ctrl+Alt+N` + configurable Quick Search), low-level Caps Lock hook, audio endpoint monitoring & switching, fullscreen & session-lock detection, Windows toast notification listener, startup registration, and `settings.ini` persistence. |
 | `src/shell/ilha.cpp` | Core Dynamic Island layout, physics/springs, compact HUDs & privacy dots, Home player, Timer, Clipboard, Drag-and-drop File Shelf, System Monitor graphs, and Search/Peek host triggers. |
 | `src/shell/ui.cpp`, `anim.cpp`, `liquid.cpp`, `shell.h` | Direct2D & DirectComposition surface management, 120Hz frame clock, animation timing, Sequoia/Tahoe/Golden Gate/Leopard glass styling, and GPU trimming. |
-| `src/quick_controls.cpp`, `quick_controls.h` | Standalone borderless Quick Controls overlay window: Overview, Wi-Fi, Bluetooth, Sound, Display, Notch, Running Apps, Search, Search Settings, custom key capture, sliders, inline password/PIN/confirmation prompts. |
+| `src/quick_controls.cpp`, `quick_controls.h` | Standalone borderless Quick Controls overlay window: Overview, Wi-Fi, Bluetooth, Sound, Display, Notch, Search, Search Settings, custom key capture, sliders, inline password and pairing prompts. |
 | `src/quick_search.cpp`, `quick_search.h` | Instant Spotlight engine: compact UTF-8 `FileArena` pre-indexer, Windows Search (`Search.CollatorDSO`) + async deep BFS, Start Menu & `App Paths` launcher (UWP excluded), inline math evaluator, URL/path handling, `yt`/`gpt`/`opus`/web bangs, browser detection, and `Ctrl+T` Terminal launcher. |
 | `src/quick_devices.cpp`, `quick_devices.h` | Wi-Fi scanning & WPA2/WPA3 connection, Windows Mobile Hotspot toggling (`NetworkOperatorTetheringManager`), Bluetooth scanning & inline PIN pairing, and WMI + DDC/CI display brightness control. |
-| `src/quick_apps.cpp`, `quick_apps.h` | Foreground & background process enumerator with working-set RAM stats, protected-app rules, elevation checks, unsaved-work detection, and `End safe` batch cleanup. |
-| `src/lyrics.cpp`, `lyrics.h` | LRCLIB HTTP client, JSON parsing, synced `.lrc` timestamp parser, and track lookup cache. |
+| `src/lyrics.cpp`, `lyrics.h` | Lyrics provider clients, TTML and LRC parsing, and timed lyric data. |
 | `src/installer/packer.cpp`, `setup.cpp`, `setup.rc`, `setup_resources.h` | Payload packer and Chrome-style native Direct2D self-extracting installer & uninstaller (`WacOSNotch-Setup-x64.exe`). |
 | `src/comum/`, `src/settings.rc`, `src/settings_resources.h` | Shared icons, localization helpers, glass border primitives, typography helpers, and resource dialogs (custom Auto-hide delay dialog). |
 
