@@ -42,6 +42,8 @@ constexpr UINT TaskDoneMsg = WM_APP + 1;
 constexpr UINT AnimFrameMsg = WM_APP + 2;
 constexpr int OverviewWidth = 244;
 constexpr int OverviewHeight = 156;
+constexpr int OverviewGutter = 12;
+constexpr int CustomizeWidth = 102;
 constexpr UINT WifiOff = 1000, BluetoothOff = 1001, ChevronRight = 1002;
 enum class Page { Overview, Wifi, Bluetooth, Sound, Display, Notch, Search, SearchSettings, Layout };
 enum Control {
@@ -100,10 +102,11 @@ constexpr int PageGutter = 16;
 constexpr int HeaderDividerY = 52;
 constexpr int CardWidth = PanelWidth - 2 * PageGutter;
 constexpr int CardFillPct = 6;
-constexpr int LayoutX = 21, LayoutColumn = 55, LayoutRow = 48, HeaderY = 82, ControlsY = 158;
+constexpr int LayoutX = 21, LayoutColumn = 55, LayoutRow = 48, HeaderY = 86, ControlsY = 166;
 constexpr std::size_t GridColumns = 6;
+constexpr wchar_t LayoutHelp[] = L"Ctrl + ←/→ to reorder  ·  Ctrl + ↑/↓ to move between sections";
 int LayoutControlRows() { return static_cast<int>((Layout().controls.size() + GridColumns - 1) / GridColumns); }
-int LayoutHeight() { return ControlsY + LayoutControlRows() * LayoutRow + 32; }
+int LayoutHeight() { return ControlsY + LayoutControlRows() * LayoutRow + 36; }
 
 constexpr int SearchFieldTop = 62, SearchFieldHeight = 38, SearchListTop = 108;
 constexpr int SearchRowHeight = 36, SearchMaxRows = 5;
@@ -112,7 +115,10 @@ constexpr int SearchFooterHeight = 62;
 struct LayoutDrop {
     bool header;
     std::size_t index;
+    int row;
     bool allowed;
+
+    bool operator==(const LayoutDrop&) const = default;
 };
 
 struct LayoutDrag {
@@ -1769,6 +1775,7 @@ void CancelPrompt() {
 }
 
 void SetupPage(Page page) {
+    const bool returnToCustomize = panel.page == Page::Layout && page == Page::Overview;
     FinishLayoutDrag();
     CancelJob();
     ClearField();
@@ -1825,7 +1832,7 @@ void SetupPage(Page page) {
     case Page::Notch: title = L"Notch"; titleWidth = 304; break;
     case Page::Search: title = L"Search"; titleWidth = 158; break;
     case Page::SearchSettings: title = L"Search settings"; titleWidth = 304; break;
-    case Page::Layout: title = L"Customize buttons"; titleWidth = 214; break;
+    case Page::Layout: title = L"Customize buttons"; titleWidth = 184; break;
     default: break;
     }
     if (!overview) Button(Back, L"Back", PageGutter, 12, 28, 28);
@@ -1836,8 +1843,8 @@ void SetupPage(Page page) {
               SS_NOPREFIX | SS_ENDELLIPSIS, 0, 52, 29, titleWidth, 16);
     if (panel.summary) SendMessageW(panel.summary, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
     panel.status = Add(WC_STATICW, L"", SS_NOPREFIX | SS_ENDELLIPSIS, StatusText,
-                       overview ? 12 : PageGutter, panel.panelH - 22,
-                       panel.panelW - (overview ? 58 : 2 * PageGutter), 16);
+                       overview ? OverviewGutter : PageGutter, panel.panelH - 22,
+                       panel.panelW - (overview ? 2 * OverviewGutter + CustomizeWidth + 8 : 2 * PageGutter), 16);
     if (panel.status) SendMessageW(panel.status, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
 
     switch (page) {
@@ -1854,7 +1861,8 @@ void SetupPage(Page page) {
                 Button(action.id, name, group.x + left, group.y, right - left, group.height);
             }
         }
-        Button(Customize, L"Customize header and Quick Controls", 202, panel.panelH - 26, 30, 24);
+        Button(Customize, L"Customize", panel.panelW - OverviewGutter - CustomizeWidth,
+               panel.panelH - 26, CustomizeWidth, 24);
         Status(L"Quick Controls");
         UpdateHotspotButton();
         if (!Busy()) {
@@ -1869,11 +1877,18 @@ void SetupPage(Page page) {
         }
         break;
     case Page::Layout: {
-        Button(ResetLayout, L"Reset", 274, 13, 82, 26);
-        const std::wstring headerLabel = L"Notch header · " + std::to_wstring(Layout().header.size()) +
-            L" of " + std::to_wstring(ButtonLayout::MaxHeader) + L" slots";
-        SectionLabel(headerLabel.c_str(), 18, 60, 336);
-        SectionLabel(L"Quick Controls grid", 18, 138, 336);
+        Button(ResetLayout, L"Reset layout", 244, 13, 112, 26);
+        const auto defaults = ButtonLayout::Defaults();
+        Enable(ResetLayout, Layout().header != defaults.header || Layout().controls != defaults.controls);
+        Write(panel.summary, L"Drag buttons to rearrange them.");
+        SectionLabel(L"Notch header", 18, HeaderY - 23, 200);
+        const auto count = std::to_wstring(Layout().header.size()) + L" / " +
+            std::to_wstring(ButtonLayout::MaxHeader) + L" slots used";
+        if (auto capacity = Add(WC_STATICW, count.c_str(), SS_RIGHT | SS_NOPREFIX, 0, 234, HeaderY - 23, 120, 16)) {
+            SendMessageW(capacity, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
+            panel.sectionLabels.push_back(capacity);
+        }
+        SectionLabel(L"Quick Controls", 18, ControlsY - 23, 200);
         auto addActions = [&](const auto& actions, int top) {
             for (std::size_t i = 0; i < actions.size(); ++i) {
                 const auto action = actions[i];
@@ -1884,7 +1899,7 @@ void SetupPage(Page page) {
         };
         addActions(Layout().header, HeaderY);
         addActions(Layout().controls, ControlsY);
-        Status(L"Drag icons between sections or use Ctrl + arrow keys.");
+        Status(LayoutHelp);
         break;
     }
     case Page::Wifi:
@@ -2032,6 +2047,7 @@ void SetupPage(Page page) {
         SyncAlpha();
     }
     InvalidateRect(panel.window, nullptr, HighContrast());
+    if (returnToCustomize) SetFocus(Item(Customize));
 }
 
 void RequestRadio() {
@@ -2081,21 +2097,27 @@ void FinishLayoutDrag() {
     if (!panel.drag) return;
     panel.drag.reset();
     if (HWND captured = GetCapture(); captured && IsChild(panel.window, captured)) ReleaseCapture();
+    Status(LayoutHelp);
     RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void ApplyLayout(ButtonLayout layout, std::optional<Action> focus = {}) {
     if (!SaveButtonLayout(layout.Save())) {
-        Status(L"Couldn’t save the button layout.");
+        StatusHold(L"Couldn’t save the button layout.");
         return;
     }
     Layout() = std::move(layout);
+    panel.suppressPageFade = true;
     SetupPage(Page::Layout);
+    panel.suppressPageFade = false;
     ilha::ResizeQuickControls();
     if (focus) {
         if (HWND button = Item(static_cast<Control>(LayoutFirst + static_cast<int>(*focus))))
             SetFocus(button);
+    } else {
+        SetFocus(Item(Back));
     }
+    StatusHold(focus ? L"Layout saved." : L"Default layout restored.");
 }
 
 void MoveLayoutAction(Action action, bool header, std::size_t index) {
@@ -2113,7 +2135,8 @@ std::optional<LayoutDrop> LayoutTarget(Action action, POINT point) {
     const auto column = std::clamp(static_cast<int>((x - LayoutX + LayoutColumn / 2) / LayoutColumn),
                                    0, static_cast<int>(GridColumns));
     const bool alreadyInHeader = std::find(actions.begin(), actions.end(), action) != actions.end();
-    return LayoutDrop{ header, std::min(actions.size(), row * GridColumns + column),
+    const auto index = std::min(actions.size(), row * GridColumns + column);
+    return LayoutDrop{ header, index, std::min(row, static_cast<int>(index / GridColumns)),
         !header || alreadyInHeader || actions.size() < ButtonLayout::MaxHeader };
 }
 
@@ -2137,20 +2160,28 @@ bool LayoutPointer(HWND button, UINT message, LPARAM l) {
     if (message != WM_MOUSEMOVE && message != WM_LBUTTONUP) return false;
     POINT point{ GET_X_LPARAM(l), GET_Y_LPARAM(l) };
     MapWindowPoints(button, panel.window, &point, 1);
-    if (std::abs(point.x - panel.drag->origin.x) >= Px(4) || std::abs(point.y - panel.drag->origin.y) >= Px(4))
-        panel.drag->moving = true;
+    const bool began = !panel.drag->moving &&
+        (std::abs(point.x - panel.drag->origin.x) >= Px(4) || std::abs(point.y - panel.drag->origin.y) >= Px(4));
+    if (began) panel.drag->moving = true;
     if (message == WM_LBUTTONUP) {
         const auto target = panel.drag->moving ? LayoutTarget(action, point) : std::nullopt;
         FinishLayoutDrag();
         if (target && target->allowed) MoveLayoutAction(action, target->header, target->index);
-        else if (target) Status(L"The header holds up to six movable buttons.");
+        else if (target) StatusHold(L"The notch header is full. Move a button out first.");
         return true;
     }
     if (panel.drag->moving) {
-        panel.drag->drop = LayoutTarget(action, point);
+        const auto target = LayoutTarget(action, point);
+        const bool changed = target != panel.drag->drop;
+        panel.drag->drop = target;
         SetCursor(LoadCursorW(nullptr, panel.drag->drop && panel.drag->drop->allowed ? IDC_SIZEALL : IDC_NO));
-        if (panel.tooltip) SendMessageW(panel.tooltip, TTM_POP, 0, 0);
-        RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        if (changed || began) {
+            if (panel.tooltip) SendMessageW(panel.tooltip, TTM_POP, 0, 0);
+            if (!target) Status(L"Drag to a section to place the button.");
+            else if (!target->allowed) Status(L"The notch header is full.");
+            else Status(target->header ? L"Release to place in the notch header." : L"Release to place in Quick Controls.");
+            RedrawWindow(panel.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
     }
     return true;
 }
@@ -2216,6 +2247,9 @@ void Tick() {
         Write(Item(Play), ilha::MediaPlaying() ? L"Pause" : L"Play");
         if (GetTickCount64() >= panel.statusHoldUntil)
             Status(ilha::MediaAvailable() ? L"Quick Controls" : L"No media playing");
+    } else if (panel.page == Page::Layout && !panel.drag && panel.statusHoldUntil &&
+               GetTickCount64() >= panel.statusHoldUntil) {
+        StatusHold(LayoutHelp, 0);
     } else if (panel.page == Page::Sound) {
         RefreshAudio();
     } else if (panel.page == Page::Display && panel.pendingBrightness && !Busy()) {
@@ -2272,7 +2306,10 @@ void Command(int id, int notify) {
     }
     switch (id) {
     case Back: SetupPage(panel.page == Page::SearchSettings ? Page::Search : Page::Overview); break;
-    case Customize: SetupPage(Page::Layout); break;
+    case Customize:
+        SetupPage(Page::Layout);
+        SetFocus(Item(Back));
+        break;
     case ResetLayout: ApplyLayout(ButtonLayout::Defaults()); break;
     case WifiTab: SetupPage(Page::Wifi); break;
     case BluetoothTab: SetupPage(Page::Bluetooth); break;
@@ -2607,7 +2644,6 @@ std::wstring ButtonCaption(HWND window, UINT id, Action editorAction) {
         static_assert(std::size(captions) == Actions.size());
         return captions[static_cast<std::size_t>(editorAction)];
     }
-    if (id == ResetLayout) return L"Reset";
     if (id == OpenTerminal) return L"Terminal";
     if (id == Settings && panel.page == Page::Search) return L"Settings";
     if (id == StyleActivity) return L"Activity only";
@@ -2652,7 +2688,7 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
         item.CtlID - LayoutFirst < Actions.size();
     const auto editorAction = editorButton ? static_cast<Action>(item.CtlID - LayoutFirst) : Action::Count;
     const auto id = editorButton ? static_cast<UINT>(Info(editorAction).id) : item.CtlID;
-    const bool labeled = panel.page != Page::Overview;
+    const bool labeled = panel.page != Page::Overview || id == Customize;
     const auto caption = labeled ? ButtonCaption(item.hwndItem, id, editorAction) : std::wstring{};
     const bool lyricsEnabled = id == Lyrics && shell::Setting(L"lyrics", L"1") != L"0";
     const bool selected = static_cast<int>(id) == panel.activeStyle || hotkeySelected || hotspotSelected ||
@@ -2692,14 +2728,15 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     if (auto* rt = BeginCanvas(widthPx, heightPx, clear)) {
         auto* br = panel.canvas.brush.get();
         const float wDip = Dip(widthPx), hDip = Dip(heightPx);
-        if (panel.page == Page::Overview && !contrast) {
+        if (!labeled && !contrast) {
             DrawOverviewButton(rt, br, item, wDip, hDip, hoverB, pressB, selectB, selected, disabled);
             EndCanvas(item.hDC, rect.left, rect.top, widthPx, heightPx);
             return TRUE;
         }
 
         const D2D1_RECT_F full = D2D1::RectF(0.f, 0.f, wDip, hDip);
-        const float rad = std::min(ChipRadius(hDip), std::min(wDip, hDip) / 2.f);
+        const float rad = editorButton ? (Leopard() ? 5.f : 9.f)
+            : std::min(ChipRadius(hDip), std::min(wDip, hDip) / 2.f);
         const auto path = ButtonPath(id, lyricsEnabled || (editorButton && id == Lyrics));
 
         if (contrast) {
@@ -2710,7 +2747,11 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
                 D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f), rad, rad), br);
             const auto ink = D2DColor(GetSysColor(disabled ? COLOR_GRAYTEXT : selected ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT));
             br->SetColor(ink);
-            if (panel.canvas.tfChip && !caption.empty() && role != ButtonRole::BackCircle) {
+            if (editorButton) {
+                DrawSvgIcon(rt, br, path, D2D1::RectF(0, 2, wDip, 25),
+                            panel.canvas.factory.get(), panel.canvas.icons, 16.f, 1.9f);
+                DrawD2DText(rt, br, panel.canvas.tfTile.get(), caption, D2D1::RectF(1, 25, wDip - 1, hDip - 3), ink);
+            } else if (panel.canvas.tfChip && !caption.empty() && role != ButtonRole::BackCircle) {
                 panel.canvas.tfChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 DrawD2DText(rt, br, panel.canvas.tfChip.get(), caption, D2D1::RectF(4, 0, wDip - 4, hDip), ink);
             } else {
@@ -2940,12 +2981,13 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
                 }
             }
         } else if (role == ButtonRole::EditorTile) {
-            DrawChip(rt, br, full, rad, hoverB, pressB, 0.f);
-            auto iconInk = D2D1::ColorF(1, 1, 1, disabled ? 0.45f : 0.95f);
-            if (panel.drag && panel.drag->moving && panel.drag->action == editorAction) iconInk.a = 0.35f;
+            const bool dragging = panel.drag && panel.drag->moving && panel.drag->action == editorAction;
+            DrawCard(rt, br, full, rad, dragging ? 8 : 11 + static_cast<int>(hoverB * 5.f),
+                     dragging ? 0.20f : 0.13f + hoverB * 0.09f, false);
+            const auto iconInk = D2D1::ColorF(1, 1, 1, dragging ? 0.48f : 0.96f);
             br->SetColor(iconInk);
-            DrawSvgIcon(rt, br, path, D2D1::RectF(0, 2, wDip, 26), panel.canvas.factory.get(), panel.canvas.icons, 17.f, 1.9f);
-            DrawD2DText(rt, br, panel.canvas.tfTile.get(), caption, D2D1::RectF(2, 25, wDip - 2, hDip - 2), iconInk);
+            DrawSvgIcon(rt, br, path, D2D1::RectF(0, 2, wDip, 25), panel.canvas.factory.get(), panel.canvas.icons, 16.f, 1.9f);
+            DrawD2DText(rt, br, panel.canvas.tfTile.get(), caption, D2D1::RectF(1, 25, wDip - 1, hDip - 3), iconInk);
         } else {
             DrawChip(rt, br, full, rad, hoverB, pressB, selectB);
             const auto ink = D2D1::ColorF(1, 1, 1, disabled ? 0.42f : 0.95f);
@@ -2972,7 +3014,7 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
         }
 
         if (item.itemState & ODS_FOCUS) {
-            br->SetColor(contrast ? D2DColor(GetSysColor(COLOR_BTNTEXT))
+            br->SetColor(contrast ? D2DColor(GetSysColor(COLOR_BTNTEXT)) : editorButton ? AccentBlue()
                 : (role == ButtonRole::PrimaryCta && !disabled && !Leopard())
                 ? D2D1::ColorF(0.04f, 0.52f, 1.f, 0.85f) : D2D1::ColorF(1, 1, 1, 0.55f));
             const float focusRad = std::max(0.f, rad - 2.f);
@@ -3114,8 +3156,7 @@ void PaintContainers(HDC target) {
         return;
     }
 
-    if (contrast) {
-        if (panel.page == Page::Layout) return;
+    if (contrast && panel.page != Page::Layout) {
         HWND list = Item(Devices);
         if (list && IsWindowVisible(list)) {
             const auto r = ListFrameRect();
@@ -3134,44 +3175,55 @@ void PaintContainers(HDC target) {
         return;
     }
 
-    if (auto* rt = BeginCanvas(widthPx, heightPx, panel.surface)) {
+    if (auto* rt = BeginCanvas(widthPx, heightPx, contrast ? GetSysColor(COLOR_WINDOW) : panel.surface)) {
         auto* br = panel.canvas.brush.get();
         const float wDip = Dip(widthPx);
         const float cardRad = CardRadius();
 
         // Shared inner-page header hairline divider
-        br->SetColor(D2D1::ColorF(1, 1, 1, Leopard() ? 0.16f : 0.09f));
+        br->SetColor(contrast ? D2DColor(GetSysColor(COLOR_WINDOWFRAME))
+            : D2D1::ColorF(1, 1, 1, Leopard() ? 0.16f : 0.09f));
         rt->DrawLine(D2D1::Point2F(16.f, HeaderDividerY + 0.5f), D2D1::Point2F(wDip - 16.f, HeaderDividerY + 0.5f), br, 1.f);
 
         if (panel.page == Page::Layout) {
-            auto zone = [&](bool header, float y, float height) {
-                const auto rect = D2D1::RectF(16.f, y, 356.f, y + height);
-                const bool targetZone = panel.drag && panel.drag->drop && panel.drag->drop->header == header;
-                DrawCard(rt, br, rect, cardRad, CardFillPct, 0.15f, targetZone && panel.drag->drop->allowed);
+            auto zone = [&](bool header, int top, int rows) {
+                const auto rect = D2D1::RectF(PageGutter, top - 5.f, PanelWidth - PageGutter, top + rows * LayoutRow + 1.f);
+                const auto* drop = panel.drag && panel.drag->drop && panel.drag->drop->header == header
+                    ? &*panel.drag->drop : nullptr;
+                const auto marker = contrast ? D2DColor(GetSysColor(drop && drop->allowed ? COLOR_HIGHLIGHT : COLOR_WINDOWTEXT))
+                    : drop && !drop->allowed ? AccentRed() : AccentBlue();
+                if (!contrast) DrawCard(rt, br, rect, cardRad, CardFillPct, 0.13f, false);
+                if (drop || contrast) {
+                    br->SetColor(drop ? marker : D2DColor(GetSysColor(COLOR_WINDOWFRAME)));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(rect, cardRad, cardRad), br, drop ? 1.5f : 1.f);
+                }
                 if (header) {
                     const float slotRad = Leopard() ? 5.f : 9.f;
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+                    const auto slotInk = contrast ? D2DColor(GetSysColor(COLOR_GRAYTEXT)) : D2D1::ColorF(1, 1, 1, 0.16f);
+                    br->SetColor(slotInk);
                     for (std::size_t slot = Layout().header.size(); slot < ButtonLayout::MaxHeader; ++slot) {
                         const float sx = static_cast<float>(LayoutX + slot * LayoutColumn);
-                        const float sy = static_cast<float>(HeaderY);
+                        const float sy = static_cast<float>(top);
                         rt->DrawRoundedRectangle(D2D1::RoundedRect(
                             D2D1::RectF(sx + 0.5f, sy + 0.5f, sx + LayoutColumn - 4.5f, sy + LayoutRow - 4.5f),
                             slotRad, slotRad), br, 1.f);
+                        const float cx = sx + (LayoutColumn - 4.f) / 2.f;
+                        const float cy = sy + (LayoutRow - 4.f) / 2.f;
+                        rt->DrawLine({cx - 4.f, cy}, {cx + 4.f, cy}, br, 1.f);
+                        rt->DrawLine({cx, cy - 4.f}, {cx, cy + 4.f}, br, 1.f);
                     }
                 }
-                if (!targetZone || !panel.drag->drop->allowed) return;
-                const auto index = panel.drag->drop->index;
-                const auto& list = header ? Layout().header : Layout().controls;
-                const bool rowEnd = index > 0 && index == list.size() && index % GridColumns == 0;
-                const auto row = rowEnd ? index / GridColumns - 1 : index / GridColumns;
-                const auto col = rowEnd ? GridColumns : index % GridColumns;
+                if (!drop || !drop->allowed) return;
+                const auto col = drop->index - drop->row * GridColumns;
                 const float x = LayoutX + col * LayoutColumn - 2.f;
-                const float top = (header ? HeaderY : ControlsY) + row * LayoutRow;
-                br->SetColor(D2D1::ColorF(0.45f, 0.72f, 1.f, 0.92f));
-                rt->DrawLine(D2D1::Point2F(x, top + 4.f), D2D1::Point2F(x, top + LayoutRow - 8.f), br, 2.f);
+                const float y = top + drop->row * LayoutRow;
+                br->SetColor(marker);
+                rt->DrawLine({x, y + 5.f}, {x, y + LayoutRow - 9.f}, br, 2.f);
+                rt->FillEllipse(D2D1::Ellipse({x, y + 5.f}, 2.f, 2.f), br);
+                rt->FillEllipse(D2D1::Ellipse({x, y + LayoutRow - 9.f}, 2.f, 2.f), br);
             };
-            zone(true, 78.f, 52.f);
-            zone(false, 154.f, LayoutControlRows() * static_cast<float>(LayoutRow) + 8.f);
+            zone(true, HeaderY, 1);
+            zone(false, ControlsY, LayoutControlRows());
             EndCanvas(target, 0, 0, widthPx, heightPx);
             return;
         }
@@ -3718,7 +3770,7 @@ bool Translate(MSG& message) {
             const auto index = static_cast<std::size_t>(std::find(list.begin(), list.end(), action) - list.begin());
             if (message.wParam == VK_UP && !header) {
                 if (layout.header.size() < ButtonLayout::MaxHeader) MoveLayoutAction(action, true, layout.header.size());
-                else Status(L"The header holds up to six movable buttons.");
+                else StatusHold(L"The notch header is full. Move a button out first.");
             } else if (message.wParam == VK_DOWN && header) {
                 MoveLayoutAction(action, false, layout.controls.size());
             } else if (message.wParam == VK_LEFT && index > 0) {

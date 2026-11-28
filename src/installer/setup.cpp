@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr wchar_t kAppName[] = L"WacOS Notch";
-constexpr wchar_t kAppVersion[] = L"1.2.5";
+constexpr wchar_t kAppVersion[] = L"1.2.6";
 constexpr wchar_t kPublisher[] = L"WacOS Notch contributors";
 constexpr wchar_t kClassName[] = L"WacOSNotchSetupWindow";
 constexpr wchar_t kExeName[] = L"WacOSNotch.exe";
@@ -707,6 +707,7 @@ void DrawGlassButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, HitId id, 
     const bool hover = g_ui.hoverId == id;
     const bool press = g_ui.pressId == id;
     const bool focused = g_ui.focusId == id;
+    const bool disclosure = id == HitSecondary && (g_ui.page == Page::Ready || g_ui.page == Page::Installed);
     const float h = r.bottom - r.top;
     const float rad = h / 2.f;
     const auto rr = D2D1::RoundedRect(r, rad, rad);
@@ -722,6 +723,15 @@ void DrawGlassButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, HitId id, 
         rt->FillRoundedRectangle(rr, br);
         br->SetColor(D2D1::ColorF(1.f, 0.44f, 0.40f, press || hover ? 0.72f : 0.45f));
         rt->DrawRoundedRectangle(D2D1::RoundedRect({ r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f }, rad - 0.5f, rad - 0.5f), br, 1.f);
+    } else if (disclosure) {
+        const float fill = press ? 0.18f : hover ? 0.13f : g_ui.customizeOpen ? 0.10f : 0.06f;
+        br->SetColor(D2D1::ColorF(1, 1, 1, fill));
+        rt->FillRoundedRectangle(rr, br);
+        br->SetColor(focused ? D2D1::ColorF(0.55f, 0.76f, 1.f)
+            : D2D1::ColorF(1, 1, 1, hover || g_ui.customizeOpen ? 0.26f : 0.17f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(
+            { r.left + 1.f, r.top + 1.f, r.right - 1.f, r.bottom - 1.f }, rad - 1.f, rad - 1.f),
+            br, focused ? 1.5f : 1.f);
     } else {
         const float a = press ? 0.22f : hover ? 0.16f : 0.09f;
         br->SetColor(D2D1::ColorF(1, 1, 1, a));
@@ -729,7 +739,7 @@ void DrawGlassButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, HitId id, 
         vidro::Borda(rt, r, rad, 1.f, true, 0.65f, true, hover || press ? 1.f : 0.35f);
     }
 
-    if (focused) {
+    if (focused && !disclosure) {
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f));
         rt->DrawRoundedRectangle(D2D1::RoundedRect({ r.left - 2.f, r.top - 2.f, r.right + 2.f, r.bottom + 2.f }, rad + 2.f, rad + 2.f), br, 1.f);
     }
@@ -738,7 +748,22 @@ void DrawGlassButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, HitId id, 
         : styleKind == 2 ? D2D1::ColorF(1.f, 0.85f, 0.84f, 1.f)
         : D2D1::ColorF(1, 1, 1, 0.96f);
 
-    if (glyph && g_ui.tfIcon && g_ui.tfBtn && label && *label) {
+    if (disclosure) {
+        const float chevronX = r.right - 16.f;
+        const float chevronY = (r.top + r.bottom) / 2.f;
+        const float direction = g_ui.customizeOpen ? -1.f : 1.f;
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.76f));
+        rt->DrawLine({ chevronX - 4.f, chevronY - 2.f * direction },
+                     { chevronX, chevronY + 2.f * direction }, br, 1.5f);
+        rt->DrawLine({ chevronX, chevronY + 2.f * direction },
+                     { chevronX + 4.f, chevronY - 2.f * direction }, br, 1.5f);
+        if (g_ui.tfBtn) {
+            br->SetColor(ink);
+            g_ui.tfBtn->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            rt->DrawText(label, static_cast<UINT32>(wcslen(label)), g_ui.tfBtn,
+                         { r.left + 8.f, r.top, r.right - 28.f, r.bottom }, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    } else if (glyph && g_ui.tfIcon && g_ui.tfBtn && label && *label) {
         IDWriteTextLayout* tl = nullptr;
         float textW = 60.f;
         if (SUCCEEDED(g_ui.dw->CreateTextLayout(label, static_cast<UINT32>(wcslen(label)), g_ui.tfBtn, 300.f, h, &tl))) {
@@ -1055,12 +1080,12 @@ void Paint() {
         if (g_ui.page == Page::Installed) {
             DrawGlassButton(rt, br, HitPrimary, { 28.f, btnY, 178.f, btnY + btnH }, L"Update", 0xE896, 1);
             DrawGlassButton(rt, br, HitSecondary, { 186.f, btnY, 306.f, btnY + btnH },
-                            g_ui.customizeOpen ? L"Hide options" : L"Customize", 0xE713, 0);
+                            L"Customize", 0, 0);
             DrawGlassButton(rt, br, HitUninstall, { 314.f, btnY, W - 28.f, btnY + btnH }, L"Uninstall", 0xE74D, 2);
         } else {
             DrawGlassButton(rt, br, HitPrimary, { 28.f, btnY, 274.f, btnY + btnH }, L"Install", 0xE896, 1);
             DrawGlassButton(rt, br, HitSecondary, { 284.f, btnY, W - 28.f, btnY + btnH },
-                            g_ui.customizeOpen ? L"Hide options" : L"Customize", 0xE713, 0);
+                            L"Customize", 0, 0);
         }
 
         if (g_ui.customizeOpen) {

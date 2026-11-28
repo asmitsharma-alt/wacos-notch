@@ -42,7 +42,7 @@ WacOS Notch ships with a **native Direct2D installer and uninstaller**. It insta
 | Screen | Controls & Behavior | Preview |
 | --- | --- | --- |
 | **Ready to Install** | Shows the destination for your Windows account. Buttons include **Install**, **Customize**, **View MIT License**, **Minimize** (`–`), and **Close** (`×`). | <img src="docs/installer-ready.png" alt="Custom Direct2D installer ready screen with Install, Customize, and View MIT License" width="380"> |
-| **Customize Drawer** | Smoothly expands inline below the action row (`Hide options` collapses it). Includes: **Browse…** folder picker and checkboxes for **Start WacOS Notch automatically with Windows**, **Add Start Menu shortcut**, and **Launch WacOS Notch when finished**. | <img src="docs/installer-customize.png" alt="Expanded Customize drawer showing Install folder picker and three option checkboxes" width="380"> |
+| **Customize Drawer** | Select **Customize** to expand or collapse the options below the action row. Includes **Browse…** and checkboxes for **Start WacOS Notch automatically with Windows**, **Add Start Menu shortcut**, and **Launch WacOS Notch when finished**. | <img src="docs/installer-customize.png" alt="Expanded Customize drawer showing Install folder picker and three option checkboxes" width="380"> |
 | **MIT License Viewer** | Built-in scrollable monospace MIT License viewer (`View MIT License` link) with **Back** button and `Esc` support. | <img src="docs/installer-license.png" alt="Built-in MIT License viewer with scrollable license text and Back button" width="380"> |
 | **Install Complete** | Live Direct2D progress bar transitions to **All set** with **Launch WacOS Notch** and **Done** buttons. | <img src="docs/installer-done.png" alt="Installer completion screen with Launch WacOS Notch and Done buttons" width="380"> |
 | **Existing Install Detection** | Re-running `WacOSNotch-Setup-x64.exe` when already installed shows **WacOS Notch is installed** (`Settings preserved`) with **Update**, **Customize**, and **Uninstall**. | <img src="docs/installer-installed.png" alt="Existing installation detected screen with Update, Customize, and Uninstall buttons" width="380"> |
@@ -101,7 +101,7 @@ Click the compact notch (or enable **Open on hover**) to open the expanded islan
 
 Open **Quick Controls** from the sliders tab inside the expanded notch, from the tray menu, via Quick Search actions (`notch:wifi`, `notch:display`, etc.), or directly via the global hotkey (opens straight to **Search**). Every sub-page is keyboard-navigable (`Esc` goes back / closes).
 
-Select the **Customize** icon in Quick Controls or right-click the notch header. Drag icons between **Header** and **Quick Controls**, or within either section. Use **Ctrl+↑/↓** to move a focused icon between sections and **Ctrl+←/→** to reorder it. The layout saves automatically. The header holds up to six movable buttons alongside the pinned Quick Controls and Settings buttons.
+Select **Customize** in Quick Controls or right-click the notch header. Drag buttons within or between **Notch header** and **Quick Controls**. The drop indicator shows where a button will land. Use **Ctrl+↑/↓** to move a focused button between sections and **Ctrl+←/→** to reorder it. Changes save automatically. Select **Reset layout** to restore the defaults. The header holds up to six movable buttons alongside the pinned Quick Controls and Settings buttons.
 
 <table>
   <tr>
