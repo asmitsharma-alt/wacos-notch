@@ -8,9 +8,9 @@
 
 namespace quick {
 
-inline constexpr int PanelWidth = 372;
-inline constexpr int PanelHeight = 320;
-inline constexpr int SearchWidth = 428;
+inline constexpr int PanelWidth = 356;
+inline constexpr int PanelHeight = 322;
+inline constexpr int SearchWidth = 396;
 
 struct PanelSize { int width = PanelWidth; int height = PanelHeight; };
 
@@ -36,6 +36,12 @@ void SetNotchStyle(int style);
 void ChooseTheme(HWND owner);
 void OpenAutoHide(HWND owner);
 void ToggleLyrics();
+bool TransparencyMode();
+void SetTransparencyMode(bool on);
+int TransparencyDensity();
+void SetTransparencyDensity(int density);
+bool ClickThrough();
+void SetClickThrough(bool on);
 bool SaveButtonLayout(const std::wstring& value);
 const std::vector<Action>& HeaderActions();
 void DrawHeaderIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, Action action, D2D1_RECT_F box,

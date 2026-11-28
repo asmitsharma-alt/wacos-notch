@@ -1,8 +1,9 @@
 [Setup]
 AppId={{E450E04C-E929-45A5-8BD0-406A7AB6370D}
 AppName=WacOS Notch
-AppVersion=1.2.6
+AppVersion=1.2.7
 AppPublisher=WacOS Notch contributors
+AppPublisherURL=https://wacos-notch.pages.dev
 AppMutex=Local\StandaloneWacOSNotch
 AppSupportURL=https://github.com/asmitsharma-alt/wacos-notch/issues
 AppUpdatesURL=https://github.com/asmitsharma-alt/wacos-notch/releases

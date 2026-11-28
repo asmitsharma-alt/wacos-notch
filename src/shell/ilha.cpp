@@ -25,6 +25,7 @@
 // de quadros só roda enquanto a mola mexe; barrinhas (30 q/s), timer (4/s) e Sistema (1/s) só enquanto aparecem.
 #include "shell.h"
 #include "../comum/simbolos.h"
+#include "../comum/vector_icons.h"
 #include "../lyrics.h"
 #include "../quick_controls.h"
 #include <mmdeviceapi.h>
@@ -68,7 +69,7 @@ enum Tab { TAB_HOME, TAB_TIMER, TAB_CLIP, TAB_SHELF, TAB_STATS, TAB_QUICK, TAB_N
 enum HudKind { HUD_VOL, HUD_CAPS, HUD_BAT };
 
 // medidas em pt
-const float WMAX = 500, HMAX = 430;   // inclui o painel de controles e a folga da animação
+const float WMAX = 500, HMAX = 508;   // inclui o painel de controles e a folga da animação
 const float PILL_H = 22;              // pílula fechada (estilos ilha/notificação): cabe na barra de menus
 const float OPEN_W = 300, BODY_H = 106;  // aberta: corpo de 300 pt (o player do Atoll tem ~280) e conteúdo abaixo do cabeçalho
 const float NOTCH_W = 184;            // entalhe parado
@@ -94,7 +95,21 @@ struct Spr {
 HWND g_wnd;
 ui::GpuSurface g_s;
 bool g_on, g_notesOn, g_volOn, g_hoverOpen;
+bool g_transMode, g_clickThrough, g_altHidden;
+int g_transDensity = 55;
 Style g_style = S_NOTCH;
+float BackdropDensity() { return g_transMode ? std::clamp(g_transDensity / 100.f, 0.f, 1.f) : 1.f; }
+void SyncClickThrough() {
+    if (!g_wnd) return;
+    const bool pass = g_clickThrough || g_altHidden;
+    const LONG_PTR ex = GetWindowLongPtrW(g_wnd, GWL_EXSTYLE);
+    const LONG_PTR next = pass ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+    if (next != ex) {
+        SetWindowLongPtrW(g_wnd, GWL_EXSTYLE, next);
+        SetWindowPos(g_wnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
 float g_barPt = 24;          // altura da barra de menus (pt)
 bool g_full;                 // app em tela cheia no monitor principal (ou tela travada): some
 bool g_shown;
@@ -885,7 +900,7 @@ float HeadH() { return Notch() ? g_barPt : 28.f; }   // cabeçalho das abas (no 
 float TopOff() { return Notch() ? 0.f : std::max(0.f, (g_barPt - PILL_H) / 2); }
 
 Mode Want() {
-    if (!g_on || g_full || g_manuallyHidden) return M_HIDDEN;
+    if (!g_on || g_full || g_manuallyHidden || g_altHidden) return M_HIDDEN;
     if (g_openOn && g_tab == TAB_QUICK && (quick::InUse() || quick::Focused())) return M_OPEN;
     if (g_peekOn) return M_PEEK;
     if (g_hudOn) return M_HUD;
@@ -1144,19 +1159,21 @@ void Glyph(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, wchar_t g, IDWriteT
 }
 void Sym(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* name, D2D1_RECT_F r, D2D1_COLOR_F c) {
     br->SetColor(c);
-    if (simbolo::Draw(dc, name, r, br)) return;
-    static const std::map<std::wstring, wchar_t> glyphs{
-        {L"music.note", 0xEC4F}, {L"pause.fill", 0xE769}, {L"play.fill", 0xE768},
-        {L"forward.fill", 0xEB9D}, {L"timer", 0xE916}, {L"bolt.fill", 0xE945},
-        {L"battery.50percent", 0xEBA5}, {L"speaker.slash.fill", 0xE74F},
-        {L"speaker.wave.1.fill", 0xE993}, {L"speaker.wave.2.fill", 0xE994},
-        {L"speaker.wave.3.fill", 0xE995},
-    };
-    auto glyph = glyphs.find(name);
-    if (glyph == glyphs.end()) return;
-    auto text = D2D1::RectF((r.left + r.right) / 2 - 10, (r.top + r.bottom) / 2 - 9,
-                            (r.left + r.right) / 2 + 10, (r.top + r.bottom) / 2 + 9);
-    Glyph(dc, br, glyph->second, g_tfIconS, text, c);
+    if (!simbolo::Dir().empty() && simbolo::Draw(dc, name, r, br)) return;
+    std::wstring_view key(name);
+    if (key == L"play.fill") { vector_icons::Draw(dc, br, vector_icons::Play, r, 16.f, 1.9f, true); return; }
+    if (key == L"pause.fill") { vector_icons::Draw(dc, br, vector_icons::Pause, r, 16.f, 1.9f, true); return; }
+    if (key == L"forward.fill") { vector_icons::Draw(dc, br, vector_icons::Next, r, 15.f, 1.9f, false); return; }
+    if (key == L"timer") { vector_icons::Draw(dc, br, vector_icons::Timer, r, 16.f, 1.9f, false); return; }
+    if (key == L"music.note") { vector_icons::Draw(dc, br, vector_icons::MusicNote, r, 18.f, 1.8f, false); return; }
+    if (key == L"bolt.fill") { vector_icons::Draw(dc, br, vector_icons::Bolt, r, 14.f, 1.9f, true); return; }
+    if (key == L"battery.50percent") { vector_icons::Draw(dc, br, vector_icons::Battery, r, 16.f, 1.8f, false); return; }
+    if (key == L"speaker.slash.fill") { vector_icons::Draw(dc, br, vector_icons::Mute, r, 15.f, 1.9f, false); return; }
+    if (key == L"speaker.wave.1.fill") { vector_icons::Draw(dc, br, vector_icons::SoundLow, r, 15.f, 1.9f, false); return; }
+    if (key == L"speaker.wave.2.fill" || key == L"speaker.wave.3.fill") {
+        vector_icons::Draw(dc, br, vector_icons::Sound, r, 15.f, 1.9f, false);
+        return;
+    }
 }
 D2D1_RECT_F Around(float cx, float cy, float w, float h) { return D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2); }
 void AddHit(HitId id, D2D1_RECT_F r, int arg = 0) { g_hits.push_back({ id, r, arg }); }
@@ -1300,13 +1317,22 @@ void DrawHeader(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b)
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, (r.top + r.bottom) / 2), rr - 1, rr - 1), br);
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.5f));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(r, rr, rr), br, 0.75f);
-        } else if (on || (available && Hover(hit, id))) Chip(dc, br, r, ChipR(18), on ? 1.f : 0.f);
+        } else if (on || (available && Hover(hit, id))) {
+            Chip(dc, br, r, ChipR(18), on ? 1.f : 0.f);
+            if (on && Glassy()) {
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
+                    ChipR(18) - 0.5f, ChipR(18) - 0.5f), br, 1.f);
+            }
+        }
         const auto ink = on ? WHITE : available ? GRAY : GRAY2;
         if (hit == H_HEADER_ACTION) {
             br->SetColor(ink);
             quick::DrawHeaderIcon(dc, br, static_cast<quick::Action>(id), r, g_lyricsEnabled);
         } else {
-            Glyph(dc, br, glyph, g_tfIconS, r, ink);
+            br->SetColor(ink);
+            vector_icons::Draw(dc, br, vector_icons::QuickSliders, r, 13.f, 1.9f);
         }
         if (available) AddHit(hit, r, id);
         x += 27;
@@ -1321,7 +1347,8 @@ void DrawHeader(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b)
     drawButton(H_TAB, TAB_QUICK, 0xE9E9, g_tab == TAB_QUICK, true);
     D2D1_RECT_F gr = D2D1::RectF(b.right - 12 - 22, cy - 9, b.right - 12, cy + 9);
     if (Hover(H_GEAR)) Chip(dc, br, gr, ChipR(18), 1);
-    Glyph(dc, br, 0xE713, g_tfIconS, gr, GRAY);
+    br->SetColor(Hover(H_GEAR) ? WHITE : GRAY);
+    vector_icons::Draw(dc, br, vector_icons::Gear, gr, 12.5f, 1.8f);
     AddHit(H_GEAR, gr);
 }
 
@@ -1551,28 +1578,36 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
         bool live = has || bt.id == H_OUT;
         if (live && (Hover(bt.id) || g_pressHit == bt.id)) Chip(dc, br, r, s / 2, g_pressHit == bt.id ? 2.f : 1.f);
         switch (bt.id) {
-        case H_SHUF: Glyph(dc, br, 0xE8B1, g_tfIconS, r, has && g_m.shuffle ? (g_theme == TH_SEQUOIA ? g_m.tint : Accent()) : has && g_m.canShuffle ? WHITE : GRAY2); break;
-        case H_OUT:  Glyph(dc, br, 0xE7F4, g_tfIconS, r, WHITE); break;  // a saída de som (o menu Som)
-        case H_PLAY:
-            if (g_m.playing) Sym(dc, br, L"pause.fill", Around(bt.x, cy, 13, 17), ink);
-            else Sym(dc, br, L"play.fill", Around(bt.x + 1.5f, cy, 15, 17), ink);
+        case H_SHUF:
+            br->SetColor(has && g_m.shuffle ? (g_theme == TH_SEQUOIA ? g_m.tint : Accent()) : has && g_m.canShuffle ? WHITE : GRAY2);
+            vector_icons::Draw(dc, br, vector_icons::Shuffle, r, 13.f, 1.9f);
             break;
-        default: {
-            D2D1_RECT_F sr = Around(bt.x, cy, 21, 12);
-            if (bt.id == H_PREV) {  // não há "backward.fill" no pacote: o "forward.fill" espelhado
-                D2D1_MATRIX_3X2_F old; dc->GetTransform(&old);
-                dc->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, { bt.x, cy }) * old);
-                Sym(dc, br, L"forward.fill", sr, ink);
-                dc->SetTransform(old);
-            } else Sym(dc, br, L"forward.fill", sr, ink);
-        }
+        case H_OUT:
+            br->SetColor(WHITE);
+            vector_icons::Draw(dc, br, vector_icons::Display, r, 13.5f, 1.9f);
+            break;
+        case H_PLAY:
+            br->SetColor(ink);
+            if (g_m.playing) vector_icons::Draw(dc, br, vector_icons::Pause, r, 16.f, 1.9f, true);
+            else vector_icons::Draw(dc, br, vector_icons::Play, Around(bt.x + 1.f, cy, s, s), 16.f, 1.9f, true);
+            break;
+        case H_PREV:
+            br->SetColor(ink);
+            vector_icons::Draw(dc, br, vector_icons::Previous, r, 15.f, 1.9f);
+            break;
+        case H_NEXT:
+            br->SetColor(ink);
+            vector_icons::Draw(dc, br, vector_icons::Next, r, 15.f, 1.9f);
+            break;
+        default: break;
         }
         if (live) AddHit(bt.id, r);
     }
     if (g_m.lyricSheet && g_m.lyricSheet->credit) {
         const auto info = Around(R - 8, cy, 22, 22);
         if (Hover(H_LYRIC_CREDITS) || g_lyricCreditsOpen) Chip(dc, br, info, 11, 1);
-        Glyph(dc, br, 0xE946, g_tfIconS, info, g_lyricCreditsOpen ? MediaInk() : GRAY);
+        br->SetColor(g_lyricCreditsOpen ? MediaInk() : GRAY);
+        vector_icons::Draw(dc, br, vector_icons::Info, info, 13.f, 1.9f);
         AddHit(H_LYRIC_CREDITS, info);
         if (g_lyricCreditsOpen)
             DrawLyricCredits(dc, br, D2D1::RectF(L, y0 + 100, R, y0 + 117), *g_m.lyricSheet->credit);
@@ -1626,10 +1661,12 @@ void DrawTimer(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, 
     float by = y0 + 62;
     D2D1_RECT_F rp = D2D1::RectF(x, by - 14, x + 28, by + 14), rs = D2D1::RectF(x + 36, by - 14, x + 64, by + 14), r1 = D2D1::RectF(x + 72, by - 13, x + 130, by + 13);
     Chip(dc, br, rp, 14, Hover(H_TPAUSE) ? 1.f : 0.f);
-    if (g_tPaused) Sym(dc, br, L"play.fill", Around(x + 15, by, 10, 11), ORANGE);
-    else Sym(dc, br, L"pause.fill", Around(x + 14, by, 9, 11), ORANGE);
+    br->SetColor(ORANGE);
+    if (g_tPaused) vector_icons::Draw(dc, br, vector_icons::Play, Around(x + 15, by, 14, 14), 12.f, 1.9f, true);
+    else vector_icons::Draw(dc, br, vector_icons::Pause, rp, 12.f, 1.9f, true);
     Chip(dc, br, rs, 14, Hover(H_TSTOP) ? 1.f : 0.f);
-    Glyph(dc, br, 0xE711, g_tfIconS, rs, WHITE);
+    br->SetColor(WHITE);
+    vector_icons::Draw(dc, br, vector_icons::Close, rs, 12.f, 1.9f);
     Chip(dc, br, r1, ChipR(26), Hover(H_TPLUS) ? 1.f : 0.f);
     Text(dc, br, L"+1 min", g_tfChip, r1, WHITE);
     AddHit(H_TPAUSE, rp); AddHit(H_TSTOP, rs); AddHit(H_TPLUS, r1);
@@ -1638,7 +1675,8 @@ void DrawTimer(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, 
 void DrawClip(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, float y0) {
     const float L = b.left + 10, R = b.right - 10;
     if (g_clips.empty()) {
-        Glyph(dc, br, 0xE77F, g_tfIconL, D2D1::RectF(L, y0 + 14, R, y0 + 42), GRAY2);
+        br->SetColor(GRAY2);
+        vector_icons::Draw(dc, br, vector_icons::Clipboard, D2D1::RectF(L, y0 + 14, R, y0 + 42), 22.f, 1.6f);
         Text(dc, br, Tr(L"O que você copiar aparece aqui"), g_tfSmallC, D2D1::RectF(L, y0 + 46, R, y0 + 62), GRAY);
         return;
     }
@@ -1649,7 +1687,9 @@ void DrawClip(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
         std::wstring s = g_clips[i];
         for (auto& c : s) if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
         bool flash = g_flashClip == i && anim::Now() - g_flashAt < 1200;
-        Glyph(dc, br, flash ? 0xE73E : 0xE8C8, g_tfIconS, D2D1::RectF(r.left + 4, r.top, r.left + 22, r.bottom), flash ? GREEN : GRAY);
+        br->SetColor(flash ? GREEN : GRAY);
+        vector_icons::Draw(dc, br, flash ? vector_icons::Check : vector_icons::Copy,
+                           D2D1::RectF(r.left + 4, r.top, r.left + 22, r.bottom), 12.f, 1.9f);
         Text(dc, br, flash ? Tr(L"Copiado") : s, g_tfSub, D2D1::RectF(r.left + 27, r.top, r.right - 6, r.bottom), flash ? GREEN : WHITE);
         AddHit(H_CLIP, r, i);
     }
@@ -1672,7 +1712,8 @@ void DrawShelf(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, 
         dc->DrawRoundedRectangle(D2D1::RoundedRect(box, rr, rr), br, 1.5f, ss);
         if (ss) ss->Release();
         float cy = (box.top + box.bottom) / 2;
-        Glyph(dc, br, 0xE7B8, g_tfIconL, D2D1::RectF(L, cy - 24, R, cy), g_dragIn ? WHITE : GRAY);
+        br->SetColor(g_dragIn ? WHITE : GRAY);
+        vector_icons::Draw(dc, br, vector_icons::Shelf, D2D1::RectF(L, cy - 24, R, cy), 22.f, 1.6f);
         Text(dc, br, Tr(L"Arraste arquivos para cá"), g_tfSmallC, D2D1::RectF(L, cy + 2, R, cy + 18), g_dragIn ? WHITE : GRAY);
         return;
     }
@@ -1685,7 +1726,10 @@ void DrawShelf(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, 
             D2D1_SIZE_F s = bmp->GetSize();
             float k = std::min(34 / s.width, 34 / s.height);
             dc->DrawBitmap(bmp, Around((r.left + r.right) / 2, r.top + 22, s.width * k, s.height * k), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-        } else Glyph(dc, br, 0xE8A5, g_tfIconL, Around((r.left + r.right) / 2, r.top + 22, 34, 34), GRAY);
+        } else {
+            br->SetColor(GRAY);
+            vector_icons::Draw(dc, br, vector_icons::File, Around((r.left + r.right) / 2, r.top + 22, 34, 34), 28.f, 1.5f);
+        }
         std::wstring name = g_shelf[i].substr(g_shelf[i].find_last_of(L'\\') + 1);
         Text(dc, br, name, g_tfSmallC, D2D1::RectF(r.left + 2, r.top + 44, r.right - 2, r.top + 60), WHITE);
         AddHit(H_SHELF, r, i);
@@ -1772,7 +1816,8 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
             Sym(dc, br, s, D2D1::RectF(wingL + 2, cy - 5.5f, wingL + 19, cy + 5.5f), WHITE);
             DrawProgressT(dc, br, D2D1::RectF(rr - 84, cy - 2, rr, cy + 2), v);
         } else if (g_hud == HUD_CAPS) {
-            Glyph(dc, br, 0xE765, g_tfIconS, D2D1::RectF(wingL, cy - 9, wingL + 22, cy + 9), g_caps ? GREEN : GRAY);
+            br->SetColor(g_caps ? GREEN : GRAY);
+            vector_icons::Draw(dc, br, vector_icons::CapsLock, D2D1::RectF(wingL, cy - 9, wingL + 22, cy + 9), 14.f, 1.9f);
             Text(dc, br, g_caps ? L"Caps Lock" : Tr(L"Caps Lock desligado"), g_tfWingR, D2D1::RectF(rr - 130, cy - 8, rr, cy + 8), g_caps ? GREEN : GRAY);
         } else {
             Sym(dc, br, g_batAC ? L"bolt.fill" : L"battery.50percent", D2D1::RectF(wingL + 2, cy - 6.5f, wingL + (g_batAC ? 12 : 24), cy + 6.5f), g_batAC ? GREEN : g_batPct <= 20 ? RED : WHITE);
@@ -1788,7 +1833,10 @@ void DrawContent(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, Mode m, doubl
         else {
             br->SetColor(D2D1::ColorF(g_peek.color.r, g_peek.color.g, g_peek.color.b, 0.22f));
             dc->FillEllipse(D2D1::Ellipse({ (ic.left + ic.right) / 2, icy }, 16, 16), br);
-            Glyph(dc, br, g_peek.glyph, g_tfIconS, ic, g_peek.color);
+            br->SetColor(g_peek.color);
+            if (g_peek.glyph == 0xE896) vector_icons::Draw(dc, br, vector_icons::Download, ic, 16.f, 2.f);
+            else if (g_peek.glyph == 0xE916) vector_icons::Draw(dc, br, vector_icons::Timer, ic, 16.f, 2.f);
+            else Glyph(dc, br, g_peek.glyph, g_tfIconS, ic, g_peek.color);
         }
         float x = ic.right + 10, rr = b.right - 16;
         bool sub = !g_peek.sub.empty();
@@ -1931,6 +1979,7 @@ void Paint() {
     };
     static GeometryCache geometry;
     float top = std::max(0.f, g_rt.x), bottom = std::max(0.f, g_rb.x);
+    const float bd = BackdropDensity();
     auto& b = geometry.bounds;
     if (!geometry.body || p.left != b.left || p.right != b.right || p.top != b.top || p.bottom != b.bottom ||
         top != geometry.top || bottom != geometry.bottom || pill != geometry.pill || leoNotch != geometry.leopard) {
@@ -1950,24 +1999,24 @@ void Paint() {
     }
     auto* geo = geometry.body.get();
     float rad = std::min({ bottom, (p.bottom - p.top) / 2, (p.right - p.left) / 2 });
-    if (leoNotch && alpha > 0.01f && geo) {
+    if (leoNotch && alpha * bd > 0.01f && geo) {
         // sombra do Leopard embaixo do painel (os menus e HUDs do 10.5 têm sombra larga e macia)
         for (int i = 5; i >= 1; i--) {
             float e = i * 1.4f;
             D2D1_MATRIX_3X2_F old; dc->GetTransform(&old);
             dc->SetTransform(D2D1::Matrix3x2F::Translation(0, e) * old);
-            br->SetColor(D2D1::ColorF(0, 0, 0, 0.06f * alpha * (6 - i) / 5));
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.06f * alpha * bd * (6 - i) / 5));
             dc->DrawGeometry(geo, br, e * 1.6f);
             dc->FillGeometry(geo, br);
             dc->SetTransform(old);
         }
     }
-    if (pill && alpha > 0.01f) {
+    if (pill && alpha * bd > 0.01f) {
         // sombra suave em volta da pílula (anéis cada vez mais largos e mais fracos); no Leopard, a do HUD, mais forte
         float k = g_theme == TH_LEOPARD ? 1.6f : 1.f;
         for (int i = 4; i >= 1; i--) {
             float e = i * 1.6f;
-            br->SetColor(D2D1::ColorF(0, 0, 0, 0.07f * k * alpha * (5 - i) / 4));
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.07f * k * alpha * bd * (5 - i) / 4));
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left - e, p.top - e * 0.5f, p.right + e, p.bottom + e * 1.3f), rad + e, rad + e), br);
         }
     }
@@ -1977,48 +2026,53 @@ void Paint() {
     if (pill && Glassy()) fill = D2D1::ColorF(0.055f, 0.055f, 0.065f, 0.95f);
     if (pill && g_theme == TH_LEOPARD) fill = D2D1::ColorF(0.10f, 0.10f, 0.11f, 0.90f);
     if (quickPage) fill.a = 1;
+    fill.a *= bd;
     constexpr COLORREF graphite = RGB(30, 30, 32);
-    br->SetColor(fill);
-    if (leoNotch) {
-        // grafite do HUD: degradê de cima (mais claro) para baixo, e o verniz Aqua na faixa da barra de menus
-        ID2D1GradientStopCollection* gs = nullptr;
-        D2D1_GRADIENT_STOP st[] = { { 0, D2D1::ColorF(0.24f, 0.24f, 0.26f, 0.96f) }, { 0.22f, D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.95f) }, { 1, D2D1::ColorF(0.07f, 0.07f, 0.08f, 0.95f) } };
-        dc->CreateGradientStopCollection(st, 3, &gs);
-        ID2D1LinearGradientBrush* lg = nullptr;
-        if (gs) dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, p.top }, { 0, std::max(p.top + g_barPt * 1.4f, p.bottom) }), gs, &lg);
-        if (lg) { dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), lg); lg->Release(); }
-        else dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), br);
-        if (gs) gs->Release();
-        float band = std::min(g_barPt, p.bottom - p.top);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.11f));
-        dc->FillRectangle(D2D1::RectF(p.left, p.top, p.right, p.top + band / 2), br);  // verniz: metade de cima da faixa, corte nítido
-        if (p.bottom - p.top > g_barPt + 6) {  // aberto: a faixa vira a barra de título do HUD, com o filete embaixo
-            br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f));
-            dc->FillRectangle(D2D1::RectF(p.left, p.top + band, p.right, p.top + band + 1), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f));
-            dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 1, p.right, p.top + band + 2), br);
-        }
-        if (quickPage && p.bottom > p.top + band + 3) {
-            // Match the native controls to the graphite body below the Aqua header.
-            br->SetColor(D2D1::ColorF(GetRValue(graphite) / 255.f, GetGValue(graphite) / 255.f, GetBValue(graphite) / 255.f));
-            dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 3, p.right, p.bottom), br);
-        }
-    } else dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), br);
-    if (pill) {
-        if (g_theme == TH_LEOPARD) {
-            // o verniz do HUD do 10.5: metade de cima mais clara, com corte nítido
-            float mid = p.top + std::min(11.f, (p.bottom - p.top) / 2);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.13f));
-            dc->FillRectangle(D2D1::RectF(p.left, p.top, p.right, mid), br);
-        } else {
-            float strength = g_theme == TH_GOLDEN ? 0.18f : g_theme == TH_TAHOE ? 0.14f : 0.10f;
+    if (bd > 0.002f) {
+        const float fillBottom = (quickPage && g_transMode && !leoNotch)
+            ? std::min(p.bottom, TopOff() + HeadH() + 5.f) : p.bottom;
+        br->SetColor(fill);
+        if (leoNotch) {
+            // grafite do HUD: degradê de cima (mais claro) para baixo, e o verniz Aqua na faixa da barra de menus
             ID2D1GradientStopCollection* gs = nullptr;
-            D2D1_GRADIENT_STOP st[] = { { 0, D2D1::ColorF(1, 1, 1, strength) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };
-            dc->CreateGradientStopCollection(st, 2, &gs);
+            D2D1_GRADIENT_STOP st[] = { { 0, D2D1::ColorF(0.24f, 0.24f, 0.26f, 0.96f * bd) }, { 0.22f, D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.95f * bd) }, { 1, D2D1::ColorF(0.07f, 0.07f, 0.08f, 0.95f * bd) } };
+            dc->CreateGradientStopCollection(st, 3, &gs);
             ID2D1LinearGradientBrush* lg = nullptr;
-            if (gs) dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, p.top }, { 0, p.top + std::min(26.f, (p.bottom - p.top) * 0.6f) }), gs, &lg);
-            if (lg) { dc->FillRectangle(p, lg); lg->Release(); }
+            if (gs) dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, p.top }, { 0, std::max(p.top + g_barPt * 1.4f, p.bottom) }), gs, &lg);
+            if (lg) { dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), lg); lg->Release(); }
+            else dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, p.bottom), br);
             if (gs) gs->Release();
+            float band = std::min(g_barPt, p.bottom - p.top);
+            br->SetColor(D2D1::ColorF(1, 1, 1, 0.11f * bd));
+            dc->FillRectangle(D2D1::RectF(p.left, p.top, p.right, p.top + band / 2), br);  // verniz: metade de cima da faixa, corte nítido
+            if (p.bottom - p.top > g_barPt + 6) {  // aberto: a faixa vira a barra de título do HUD, com o filete embaixo
+                br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f * bd));
+                dc->FillRectangle(D2D1::RectF(p.left, p.top + band, p.right, p.top + band + 1), br);
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f * bd));
+                dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 1, p.right, p.top + band + 2), br);
+            }
+            if (quickPage && !g_transMode && p.bottom > p.top + band + 3) {
+                // Match the native controls to the graphite body below the Aqua header.
+                br->SetColor(D2D1::ColorF(GetRValue(graphite) / 255.f, GetGValue(graphite) / 255.f, GetBValue(graphite) / 255.f, bd));
+                dc->FillRectangle(D2D1::RectF(p.left, p.top + band + 3, p.right, p.bottom), br);
+            }
+        } else dc->FillRectangle(D2D1::RectF(p.left, p.top - 1, p.right, fillBottom), br);
+        if (pill) {
+            if (g_theme == TH_LEOPARD) {
+                // o verniz do HUD do 10.5: metade de cima mais clara, com corte nítido
+                float mid = p.top + std::min(11.f, (p.bottom - p.top) / 2);
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.13f * bd));
+                dc->FillRectangle(D2D1::RectF(p.left, p.top, p.right, mid), br);
+            } else {
+                float strength = (g_theme == TH_GOLDEN ? 0.18f : g_theme == TH_TAHOE ? 0.14f : 0.10f) * bd;
+                ID2D1GradientStopCollection* gs = nullptr;
+                D2D1_GRADIENT_STOP st[] = { { 0, D2D1::ColorF(1, 1, 1, strength) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };
+                dc->CreateGradientStopCollection(st, 2, &gs);
+                ID2D1LinearGradientBrush* lg = nullptr;
+                if (gs) dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, p.top }, { 0, p.top + std::min(26.f, (p.bottom - p.top) * 0.6f) }), gs, &lg);
+                if (lg) { dc->FillRectangle(p, lg); lg->Release(); }
+                if (gs) gs->Release();
+            }
         }
     }
     // conteúdo: o anterior some em 70 ms enquanto o novo já começa a aparecer (a forma está mudando por baixo)
@@ -2040,19 +2094,24 @@ void Paint() {
     float delay = g_mode == M_OPEN ? 0.f : (g_prev == M_OPEN || g_prev == M_PEEK) ? 90.f : 30.f;  // fechando: as asas voltam quando a forma pousa
     layer(g_mode, anim::Bezier(std::clamp((float)((t - delay) / 200), 0.f, 1.f), 0.22f, 1.f, 0.36f, 1.f), t);
     auto* line = geometry.outline.get();
-    if (line) {  // filete claro por dentro (metade do traço fica dentro do recorte)
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
+    if (line && bd > 0.01f) {  // filete claro por dentro (metade do traço fica dentro do recorte)
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f * bd));
         dc->DrawGeometry(line, br, 2);
     }
+    if (!leoNotch && Notch() && g_transMode && geo && alpha * bd > 0.02f) {
+        // Frosted inner glass hairline around the Notch silhouette when translucent
+        br->SetColor(D2D1::ColorF(1, 1, 1, (Glassy() ? 0.24f : 0.16f) * alpha * bd));
+        dc->DrawGeometry(geo, br, 1.5f);
+    }
     dc->PopLayer();
-    if (line) {  // e o contorno escuro por fora, para o painel não sumir na barra clara
-        br->SetColor(D2D1::ColorF(0, 0, 0, 0.40f * alpha));
+    if (line && bd > 0.01f) {  // e o contorno escuro por fora, para o painel não sumir na barra clara
+        br->SetColor(D2D1::ColorF(0, 0, 0, 0.40f * alpha * bd));
         dc->DrawGeometry(line, br, 1);
     }
-    if (pill && alpha > 0.01f) {
-        if (Glassy()) liquid::Rim(dc, p, rad, true, g_theme == TH_GOLDEN ? 1.f : 0.8f, 0.35f);
+    if (pill && alpha * bd > 0.01f) {
+        if (Glassy()) liquid::Rim(dc, p, rad, true, (g_theme == TH_GOLDEN ? 1.f : 0.8f) * bd, 0.35f * bd);
         else {
-            br->SetColor(D2D1::ColorF(1, 1, 1, (g_theme == TH_LEOPARD ? 0.32f : 0.13f) * alpha));
+            br->SetColor(D2D1::ColorF(1, 1, 1, (g_theme == TH_LEOPARD ? 0.32f : 0.13f) * alpha * bd));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(p.left + 0.5f, p.top + 0.5f, p.right - 0.5f, p.bottom - 0.5f), std::max(0.f, rad - 0.5f), std::max(0.f, rad - 0.5f)), br, 1);
         }
     }
@@ -2069,11 +2128,12 @@ void Paint() {
                 g_theme == TH_GOLDEN ? quick::Theme::Golden :
                 g_theme == TH_TAHOE ? quick::Theme::Tahoe : quick::Theme::Sequoia;
             const float elapsed = static_cast<float>(anim::Now() - std::max(g_tabAt, g_modeAt));
-            const float opacity = (!g_running || anim::reduceMotion) ? 1.f
+            const float animOpacity = (!g_running || anim::reduceMotion) ? 1.f
                 : anim::Bezier(std::clamp((elapsed - 20.f) / 165.f, 0.f, 1.f), 0.22f, 1.f, 0.36f, 1.f);
+            const float qcOpacity = animOpacity * (g_transMode ? std::clamp(0.45f + 0.55f * bd, 0.45f, 1.f) : 1.f);
             quick::Show(g_wnd, offset, surface, theme,
                         g_running ? availW : -1.f, g_running ? availH : -1.f, g_running ? bottom : 0.f,
-                        opacity);
+                        qcOpacity);
         } else {
             quick::Suspend();
         }
@@ -2553,6 +2613,16 @@ void ilha::Reload() {
     g_notesOn = shell::Setting(L"ilha_notificacoes", L"1") != L"0";
     g_volOn = shell::Setting(L"ilha_volume", L"1") != L"0";
     g_hoverOpen = shell::Setting(L"ilha_passar", L"0") == L"1";
+    g_clickThrough = shell::Setting(L"click_through", L"0") == L"1";
+    g_transMode = shell::Setting(L"transparency_mode", L"0") == L"1";
+    {
+        std::wstring dval = shell::Setting(L"transparency_density", L"55");
+        wchar_t* dend = nullptr;
+        long dpct = std::wcstol(dval.c_str(), &dend, 10);
+        if (dval.empty() || (dend && *dend)) dpct = 55;
+        g_transDensity = std::clamp(static_cast<int>(dpct), 0, 100);
+    }
+    SyncClickThrough();
     std::wstring delayValue = shell::Setting(L"auto_hide_seconds", L"0");
     wchar_t* end = nullptr;
     long delay = std::wcstol(delayValue.c_str(), &end, 10);
@@ -2628,9 +2698,23 @@ void ilha::ToggleVisibility() {
     Update();
 }
 
+void ilha::SetAltHidden(bool hidden) {
+    if (!g_wnd || g_altHidden == hidden) return;
+    g_altHidden = hidden;
+    if (hidden) {
+        g_hoverIn = false;
+        KillTimer(g_wnd, TM_HOVER);
+        KillTimer(g_wnd, TM_LEAVE);
+        if (GetCapture() == g_wnd) ReleaseCapture();
+    }
+    SyncClickThrough();
+    Update();
+}
+
 void ilha::OpenQuickControls() {
     if (!g_wnd || !g_on || g_full) return;
-    g_manuallyHidden = g_autoHidden = false;
+    g_manuallyHidden = g_autoHidden = g_altHidden = false;
+    SyncClickThrough();
     g_openOn = true;
     SetTab(TAB_QUICK);
     Update();
@@ -2638,7 +2722,8 @@ void ilha::OpenQuickControls() {
 
 void ilha::OpenQuickSearch() {
     if (!g_wnd || !g_on || g_full) return;
-    g_manuallyHidden = g_autoHidden = false;
+    g_manuallyHidden = g_autoHidden = g_altHidden = false;
+    SyncClickThrough();
     g_openOn = true;
     SetTab(TAB_QUICK);
     Update();

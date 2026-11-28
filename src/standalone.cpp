@@ -25,6 +25,7 @@ constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT ToastMessage = WM_APP + 2;
 constexpr UINT EndpointChanged = WM_APP + 3;
 constexpr UINT VolumeChanged = WM_APP + 4;
+constexpr UINT AltHideMessage = WM_APP + 5;
 constexpr UINT TrayId = 1;
 constexpr int ToggleVisibilityHotkey = 1;
 constexpr int SearchHotkeyId = 2;
@@ -34,12 +35,16 @@ constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\
 constexpr wchar_t StartupValue[] = L"WacOSNotch";
 enum MenuCommand { NotchStyle = 1, PillStyle, ActivityStyle, Sequoia, Tahoe, Golden, Leopard,
                    Hover, Volume, Notifications, ShowLyrics, StartWithWindows, HideOff, Hide10, Hide20, HideCustom,
+                   TransToggle, Trans0, Trans25, Trans50, Trans75, Trans100, ToggleClickThrough,
                    ToggleVisibility, OpenQuick, OpenSearchCmd, Exit };
 
 HWND host;
 std::wstring config;
 bool locked;
 bool capsHeld;
+bool leftAltHeld;
+bool rightAltHeld;
+bool altHidden;
 bool visibilityHotkeyRegistered;
 UINT searchHotkeyMod = MOD_ALT;
 UINT searchHotkeyVk = VK_SPACE;
@@ -214,10 +219,30 @@ void BindAudio() {
 }
 
 LRESULT CALLBACK CapsHook(int code, WPARAM message, LPARAM detail) {
-    if (code == HC_ACTION && reinterpret_cast<KBDLLHOOKSTRUCT*>(detail)->vkCode == VK_CAPITAL) {
-        bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-        if (down && !capsHeld) ilha::CapsLock();
-        capsHeld = down;
+    if (code == HC_ACTION) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(detail);
+        const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        if (kb->vkCode == VK_CAPITAL) {
+            if (down && !capsHeld) ilha::CapsLock();
+            capsHeld = down;
+        } else if (kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU || kb->vkCode == VK_MENU) {
+            if (kb->vkCode == VK_LMENU) {
+                if (down) leftAltHeld = true;
+                else if (up) leftAltHeld = false;
+            } else if (kb->vkCode == VK_RMENU) {
+                if (down) rightAltHeld = true;
+                else if (up) rightAltHeld = false;
+            } else {
+                if (down) leftAltHeld = true;
+                else if (up) leftAltHeld = rightAltHeld = false;
+            }
+            const bool next = leftAltHeld || rightAltHeld;
+            if (next != altHidden && host) {
+                altHidden = next;
+                PostMessageW(host, AltHideMessage, next ? 1 : 0, 0);
+            }
+        }
     }
     return CallNextHookEx(nullptr, code, message, detail);
 }
@@ -306,6 +331,23 @@ void ShowMenu(HWND owner, MenuPage page = MenuPage::All) {
         add(Volume, L"Show volume", shell::Setting(L"ilha_volume", L"1") == L"1");
         add(Notifications, L"Show Windows notifications", shell::Setting(L"ilha_notificacoes", L"1") == L"1");
         add(ShowLyrics, L"Show lyrics", shell::Setting(L"lyrics", L"1") == L"1");
+        add(ToggleClickThrough, L"Click-through mode", quick::ClickThrough());
+        if (HMENU transMenu = CreatePopupMenu()) {
+            const bool transOn = quick::TransparencyMode();
+            const int transPct = quick::TransparencyDensity();
+            auto tr = [&](UINT command, const wchar_t* label, bool checked) {
+                AppendMenuW(transMenu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), command, label);
+            };
+            tr(TransToggle, transOn ? L"Enabled" : L"Enable transparency", transOn);
+            AppendMenuW(transMenu, MF_SEPARATOR, 0, nullptr);
+            tr(Trans0, L"0% (Invisible backdrop)", transOn && transPct == 0);
+            tr(Trans25, L"25%", transOn && transPct == 25);
+            tr(Trans50, L"50%", transOn && transPct == 50);
+            tr(Trans75, L"75%", transOn && transPct == 75);
+            tr(Trans100, L"100% (Solid)", transOn && transPct == 100);
+            if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(transMenu), L"&Transparency"))
+                DestroyMenu(transMenu);
+        }
         startsWithWindows = StartsWithWindows();
         add(StartWithWindows, L"Start with &Windows", startsWithWindows);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -346,6 +388,13 @@ void ShowMenu(HWND owner, MenuPage page = MenuPage::All) {
         Set(L"auto_hide_seconds", std::to_wstring(seconds).c_str());
         break;
     }
+    case TransToggle: quick::SetTransparencyMode(!quick::TransparencyMode()); return;
+    case Trans0: quick::SetTransparencyMode(true); quick::SetTransparencyDensity(0); return;
+    case Trans25: quick::SetTransparencyMode(true); quick::SetTransparencyDensity(25); return;
+    case Trans50: quick::SetTransparencyMode(true); quick::SetTransparencyDensity(50); return;
+    case Trans75: quick::SetTransparencyMode(true); quick::SetTransparencyDensity(75); return;
+    case Trans100: quick::SetTransparencyMode(true); quick::SetTransparencyDensity(100); return;
+    case ToggleClickThrough: quick::SetClickThrough(!quick::ClickThrough()); return;
     case StartWithWindows:
         if (!SetStartWithWindows(!startsWithWindows))
             MessageBoxW(owner, L"Could not change the Windows startup setting.", L"WacOS Notch", MB_OK | MB_ICONERROR);
@@ -364,11 +413,21 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_HOTKEY:
         if (w == ToggleVisibilityHotkey) { ilha::ToggleVisibility(); return 0; }
         if (searchHotkeyRegistered && w == static_cast<WPARAM>(activeSearchHotkeyId)) {
+            altHidden = false;
+            leftAltHeld = rightAltHeld = false;
+            ilha::SetAltHidden(false);
             ilha::OpenQuickSearch();
             return 0;
         }
         break;
+    case AltHideMessage:
+        ilha::SetAltHidden(w != 0);
+        return 0;
     case WM_TIMER:
+        if (altHidden && (GetAsyncKeyState(VK_LMENU) & 0x8000) == 0 && (GetAsyncKeyState(VK_RMENU) & 0x8000) == 0) {
+            leftAltHeld = rightAltHeld = altHidden = false;
+            ilha::SetAltHidden(false);
+        }
         ilha::SetFullscreen(locked);
         if ((!watchDevices || !watchVolume) && GetTickCount64() >= nextAudioCheck) BindAudio();
         if (!watchVolume) ReadVolume();
@@ -534,6 +593,31 @@ void quick::SetNotchStyle(int style) {
 }
 void quick::ToggleLyrics() {
     Set(L"lyrics", shell::Setting(L"lyrics", L"1") == L"1" ? L"0" : L"1");
+    ilha::Reload();
+}
+bool quick::TransparencyMode() {
+    return shell::Setting(L"transparency_mode", L"0") == L"1";
+}
+void quick::SetTransparencyMode(bool on) {
+    Set(L"transparency_mode", on ? L"1" : L"0");
+    ilha::Reload();
+}
+int quick::TransparencyDensity() {
+    std::wstring val = shell::Setting(L"transparency_density", L"55");
+    wchar_t* end = nullptr;
+    long pct = std::wcstol(val.c_str(), &end, 10);
+    if (val.empty() || (end && *end)) pct = 55;
+    return std::clamp(static_cast<int>(pct), 0, 100);
+}
+void quick::SetTransparencyDensity(int density) {
+    Set(L"transparency_density", std::to_wstring(std::clamp(density, 0, 100)).c_str());
+    ilha::Reload();
+}
+bool quick::ClickThrough() {
+    return shell::Setting(L"click_through", L"0") == L"1";
+}
+void quick::SetClickThrough(bool on) {
+    Set(L"click_through", on ? L"1" : L"0");
     ilha::Reload();
 }
 std::wstring quick::SearchBrowser() { return shell::Setting(L"search_browser", L""); }

@@ -421,6 +421,7 @@ bool Create(HINSTANCE hi);
 void Reload();                  // ajustes mudaram (ilha, ilha_estilo, ilha_notificacoes, ilha_volume, ilha_passar)
 int AutoHideSeconds();
 void ToggleVisibility();
+void SetAltHidden(bool hidden);
 void OpenQuickControls();
 void OpenQuickSearch();
 void DismissQuickControls();

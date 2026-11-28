@@ -2,6 +2,8 @@
 
 WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Spotlight-style Search**, and **Live Lyrics** to Windows 11 as a lightweight, standalone native Win32 / Direct2D / DirectComposition application (`~10 MB` idle private working set, software WARP rendering with automatic GPU memory trimming when hidden).
 
+**[Live Website & Interactive Browser Demo → wacos-notch.pages.dev](https://wacos-notch.pages.dev)**
+
 <p align="center">
   <img src="docs/notch.png" alt="Expanded WacOS Notch media player with album art, synced lyric line, seek bar, playback buttons, and audio visualizer" width="440">
   &nbsp;&nbsp;
@@ -33,7 +35,7 @@ WacOS Notch brings a macOS-inspired **Dynamic Island**, **Quick Controls**, **Sp
 
 ## Install & Custom Installer
 
-Download and run **`WacOSNotch-Setup-x64.exe`** ([Latest release](https://github.com/asmitsharma-alt/wacos-notch/releases/latest)).
+Download and run **`WacOSNotch-Setup-x64.exe`** from **[wacos-notch.pages.dev](https://wacos-notch.pages.dev)** (interactive web demo & verified downloads) or [GitHub Releases](https://github.com/asmitsharma-alt/wacos-notch/releases/latest).
 
 WacOS Notch ships with a **native Direct2D installer and uninstaller**. It installs for the current user under `%LOCALAPPDATA%\Programs\WacOS Notch` by default and registers in **Windows Settings → Apps → Installed apps → WacOS Notch**. Setup closes the running app from the selected installation folder before replacing or removing files.
 
@@ -229,13 +231,15 @@ Select **Customize** in Quick Controls or right-click the notch header. Drag but
   </tr>
   <tr>
     <td valign="top">
-      <strong>9. Notch Style &amp; Themes</strong><br>
+      <strong>9. Notch Style, Transparency &amp; Click-through</strong><br>
       <ul>
         <li><strong>‹ Back</strong> — Return to Overview</li>
-        <li><strong>Notch</strong> · <strong>Pill</strong> · <strong>Activity only</strong> — Switch island geometry live</li>
+        <li><strong>Island shape</strong> — Switch between <strong>Notch</strong>, <strong>Pill</strong>, and <strong>Activity only</strong> live</li>
         <li><strong>Theme</strong> — Opens theme switcher (Sequoia, Tahoe, Golden Gate, Leopard)</li>
         <li><strong>Auto-hide</strong> — Opens Auto-hide delay picker (Off, 10s, 20s, Custom 1–3600s)</li>
-        <li><strong>Search &amp; Browser Settings</strong> — Jump straight to hotkey &amp; browser configuration</li>
+        <li><strong>Search &amp; browser</strong> — Jump straight to hotkey &amp; browser configuration</li>
+        <li><strong>Click-through</strong> — Toggle persistent pointer pass-through (<code>WS_EX_TRANSPARENT</code>) to interact with browser tabs and windows behind the notch</li>
+        <li><strong>Transparency mode &amp; Level</strong> — Toggle translucent backdrop and adjust opacity from <code>0%</code> (invisible backdrop) to <code>100%</code></li>
       </ul>
     </td>
     <td align="center">
@@ -291,6 +295,7 @@ Typing keywords like `wifi`, `hotspot`, `bluetooth`, `sound`, `display`, `apps`,
 | --- | --- | --- |
 | **Alt+Space** *(customizable)* | Anywhere in Windows | Open / dismiss **Quick Search** (falls back to **Ctrl+Alt+Space** on first launch if `Alt+Space` is taken) |
 | **Ctrl+Alt+N** | Anywhere in Windows | **Show / hide** the Dynamic Island (resets Auto-hide timer when shown) |
+| **Hold Alt** | Anywhere in Windows | Temporarily **hide notch & pass clicks through** while held, restoring cleanly on release |
 | **↑ / ↓** | Inside Quick Search box | Move result selection up/down without leaving the text cursor |
 | **Enter** | Quick Search / Prompts | Open selected item / copy math answer / submit Wi-Fi password or Bluetooth PIN |
 | **Enter** | Custom Installer | Trigger focused control or primary action (`Install`, `Update`, `Uninstall now`, `Launch WacOS Notch`, `Back`) |
@@ -322,7 +327,8 @@ Right-click or left-click the **WacOS Notch tray icon** (or click the **⚙ gear
 - **Theme**: `Sequoia` · `Tahoe` · `Golden Gate` · `Leopard`
 - **Open on hover** (checkbox)
 - **Auto-hide** submenu: `Off` · `10 seconds` · `20 seconds` · `Custom…` (`1–3600` seconds)
-- **Toggles**: `Show volume` · `Show Windows notifications` · `Show lyrics` · `Start with Windows`
+- **Toggles**: `Show volume` · `Show Windows notifications` · `Show lyrics` · `Click-through mode` · `Start with Windows`
+- **Transparency submenu**: Toggle transparency mode and quick opacity presets (`0%`, `25%`, `50%`, `75%`, `100%`)
 - **Actions**: `Quick Search` *(shows active hotkey)* · `Quick Controls` · `Show / hide notch  Ctrl+Alt+N` · `Exit`
 
 ---
@@ -377,7 +383,7 @@ CMake uses `payload_packer.exe` to compress `WacOSNotch.exe` and `LICENSE` into 
 | `src/quick_devices.cpp`, `quick_devices.h` | Wi-Fi scanning & WPA2/WPA3 connection, Windows Mobile Hotspot toggling (`NetworkOperatorTetheringManager`), Bluetooth scanning & inline PIN pairing, and WMI + DDC/CI display brightness control. |
 | `src/lyrics.cpp`, `lyrics.h` | Lyrics provider clients, TTML and LRC parsing, and timed lyric data. |
 | `src/installer/packer.cpp`, `setup.cpp`, `setup.rc`, `setup_resources.h` | Payload packer and Chrome-style native Direct2D self-extracting installer & uninstaller (`WacOSNotch-Setup-x64.exe`). |
-| `src/comum/`, `src/settings.rc`, `src/settings_resources.h` | Shared icons, localization helpers, glass border primitives, typography helpers, and resource dialogs (custom Auto-hide delay dialog). |
+| `src/comum/`, `src/comum/vector_icons.h`, `src/settings.rc`, `src/settings_resources.h` | Shared icons, vector paths, localization helpers, glass border primitives, typography helpers, and resource dialogs (custom Auto-hide delay dialog). |
 
 ---
 

@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr wchar_t kAppName[] = L"WacOS Notch";
-constexpr wchar_t kAppVersion[] = L"1.2.6";
+constexpr wchar_t kAppVersion[] = L"1.2.7";
 constexpr wchar_t kPublisher[] = L"WacOS Notch contributors";
 constexpr wchar_t kClassName[] = L"WacOSNotchSetupWindow";
 constexpr wchar_t kExeName[] = L"WacOSNotch.exe";

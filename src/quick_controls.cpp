@@ -4,6 +4,7 @@
 #include "quick_search.h"
 #include "shell/shell.h"
 #include "comum/vidro.h"
+#include "comum/vector_icons.h"
 #include <commdlg.h>
 
 #include <commctrl.h>
@@ -41,7 +42,7 @@ constexpr UINT_PTR SearchTimer = 2;
 constexpr UINT TaskDoneMsg = WM_APP + 1;
 constexpr UINT AnimFrameMsg = WM_APP + 2;
 constexpr int OverviewWidth = 244;
-constexpr int OverviewHeight = 156;
+constexpr int OverviewHeight = 164;
 constexpr int OverviewGutter = 12;
 constexpr int CustomizeWidth = 102;
 constexpr UINT WifiOff = 1000, BluetoothOff = 1001, ChevronRight = 1002;
@@ -51,7 +52,7 @@ enum Control {
     Prev, Play, Next, Lyrics, RadioToggle, Refresh, Devices, Primary, Settings,
     Password, Remember, Submit, Cancel, Level, Mute, Themes, AutoHide,
     StyleNotch, StylePill, StyleActivity,
-    SearchSettingsBtn, SearchBox, SearchBrowserBtn, HotkeyPreset1, HotkeyPreset2, HotkeyCapture,
+    SearchSettingsBtn, ClickThroughToggle, TransparencyToggle, SearchBox, SearchBrowserBtn, HotkeyPreset1, HotkeyPreset2, HotkeyCapture,
     BrowseBrowser, FallbackEngine, OpenTerminal, HotspotToggle, HomeShortcut, ClipboardShortcut,
     SystemShortcut, Customize, ResetLayout,
     StatusText = 200, PercentText = 201, LayoutFirst = 300
@@ -99,18 +100,18 @@ ButtonLayout& Layout() {
 }
 
 constexpr int PageGutter = 16;
-constexpr int HeaderDividerY = 52;
+constexpr int RightEdge = PanelWidth - PageGutter;
 constexpr int CardWidth = PanelWidth - 2 * PageGutter;
 constexpr int CardFillPct = 6;
-constexpr int LayoutX = 21, LayoutColumn = 55, LayoutRow = 48, HeaderY = 86, ControlsY = 166;
+constexpr int LayoutX = 20, LayoutColumn = 53, LayoutRow = 48, HeaderY = 82, ControlsY = 160;
 constexpr std::size_t GridColumns = 6;
 constexpr wchar_t LayoutHelp[] = L"Ctrl + ←/→ to reorder  ·  Ctrl + ↑/↓ to move between sections";
 int LayoutControlRows() { return static_cast<int>((Layout().controls.size() + GridColumns - 1) / GridColumns); }
 int LayoutHeight() { return ControlsY + LayoutControlRows() * LayoutRow + 36; }
 
-constexpr int SearchFieldTop = 62, SearchFieldHeight = 38, SearchListTop = 108;
-constexpr int SearchRowHeight = 36, SearchMaxRows = 5;
-constexpr int SearchFooterHeight = 62;
+constexpr int SearchFieldTop = 58, SearchFieldHeight = 36, SearchListTop = 102;
+constexpr int SearchRowHeight = 38, SearchMaxRows = 5;
+constexpr int SearchFooterHeight = 40;
 
 struct LayoutDrop {
     bool header;
@@ -199,6 +200,8 @@ struct Panel {
     std::map<UINT, ControlAnim> controlAnims;
     std::map<int, RowAnim> rowAnims;
     RadioState radio = RadioState::Unknown;
+    RadioState wifiOverviewRadio = RadioState::Unknown;
+    RadioState btOverviewRadio = RadioState::Unknown;
     std::optional<Network> network;
     std::shared_ptr<PairPrompt> pairing;
     std::shared_ptr<std::atomic_bool> cancel;
@@ -252,7 +255,7 @@ void BuildOverviewGroups() {
 
 int OverviewPanelHeight() {
     if (panel.overviewGroups.empty()) BuildOverviewGroups();
-    return panel.overviewGroups.size() > 5 ? 204 : OverviewHeight + 8;
+    return panel.overviewGroups.size() > 5 ? 214 : OverviewHeight + 8;
 }
 
 int SearchPageHeight(int rowCount) {
@@ -266,11 +269,11 @@ PanelSize PageDimensions(Page page) {
     case Page::Overview: return { OverviewWidth, OverviewPanelHeight() };
     case Page::Wifi:
     case Page::Bluetooth: return { PanelWidth, PanelHeight };
-    case Page::Sound: return { PanelWidth, 314 };
-    case Page::Display: return { PanelWidth, 192 };
-    case Page::Notch: return { PanelWidth, 310 };
+    case Page::Sound: return { PanelWidth, 310 };
+    case Page::Display: return { PanelWidth, 182 };
+    case Page::Notch: return { PanelWidth, 442 };
     case Page::Search: return { SearchWidth, SearchPageHeight(panel.searchItems.empty() ? SearchMaxRows : static_cast<int>(panel.searchItems.size())) };
-    case Page::SearchSettings: return { PanelWidth, 326 };
+    case Page::SearchSettings: return { PanelWidth, 314 };
     case Page::Layout: return { PanelWidth, LayoutHeight() };
     }
     return { PanelWidth, PanelHeight };
@@ -540,10 +543,9 @@ std::string_view ButtonPath(UINT id, bool lyricsEnabled = false) {
     case SearchTab: return "M 17 10 Q 17 17 10 17 Q 3 17 3 10 Q 3 3 10 3 Q 17 3 17 10 Z M 15 15 L 21 21";
     case Timer: return "M 20 13 Q 20 21 12 21 Q 4 21 4 13 Q 4 5 12 5 Q 20 5 20 13 Z M 9 2 L 15 2 M 12 8 L 12 13 L 16 15";
     case Shelf: return "M 3 14 L 6 6 L 18 6 L 21 14 L 21 20 L 3 20 Z M 3 14 L 8 14 L 10 17 L 14 17 L 16 14 L 21 14";
-    case Prev: return "M 5 5 L 5 19 M 19 5 L 8 12 L 19 19 Z";
-    case Play:
-        return ilha::MediaPlaying() ? "M 8 5 L 8 19 M 16 5 L 16 19" : "M 7 4 L 20 12 L 7 20 Z";
-    case Next: return "M 19 5 L 19 19 M 5 5 L 16 12 L 5 19 Z";
+    case Prev: return vector_icons::Previous;
+    case Play: return ilha::MediaPlaying() ? vector_icons::Pause : vector_icons::Play;
+    case Next: return vector_icons::Next;
     case Lyrics:
         return lyricsEnabled
             ? "M 3 6 L 21 6 L 21 18 L 3 18 Z M 6 10 L 10 10 M 13 10 L 18 10 M 6 14 L 18 14"
@@ -556,6 +558,8 @@ std::string_view ButtonPath(UINT id, bool lyricsEnabled = false) {
         return "M 13 4 L 20 4 L 20 11 M 20 4 L 10 14 M 9 6 L 4 6 L 4 20 L 18 20 L 18 15";
     case Settings:
     case SearchSettingsBtn: return "M 4 5 L 4 19 M 12 5 L 12 19 M 20 5 L 20 19 M 2 9 L 6 9 M 10 15 L 14 15 M 18 10 L 22 10";
+    case ClickThroughToggle: return vector_icons::PassThrough;
+    case TransparencyToggle: return vector_icons::Transparency;
     case Remember: return "M 5 12 L 10 17 L 19 7";
     case Submit: return "M 4 12 L 9 17 L 20 6";
     case Cancel: return "M 6 6 L 18 18 M 18 6 L 6 18";
@@ -582,8 +586,14 @@ constexpr std::string_view LockIconPath =
     "M 5 10 L 19 10 L 19 20 L 5 20 Z M 12 14 L 12 16.5";
 
 void DrawSvgIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, std::string_view path, D2D1_RECT_F bounds,
-                 ID2D1Factory* factory, IconCache& cache, float maxSize = 18.f, float strokeWidth = 2.f) {
+                 ID2D1Factory* factory, IconCache& cache, float maxSize = 18.f, float strokeWidth = 2.f,
+                 bool filled = false) {
     if (path.empty() || !factory) return;
+    const bool isFilled = filled || path == vector_icons::Play || path == vector_icons::Pause;
+    if (isFilled) {
+        vector_icons::Draw(rt, brush, path, bounds, maxSize, strokeWidth, true);
+        return;
+    }
     auto& geometry = cache.paths[path];
     if (!geometry) {
         winrt::com_ptr<ID2D1PathGeometry> parsed;
@@ -704,7 +714,9 @@ void UpdateNotchHeader() {
     if (panel.page != Page::Notch) return;
     const wchar_t* styleName = panel.activeStyle == StylePill ? L"Pill"
         : panel.activeStyle == StyleActivity ? L"Activity only" : L"Notch";
-    Write(panel.summary, std::wstring(L"Style: ") + styleName + L" · Theme: " + ActiveThemeLabel());
+    std::wstring summary = std::wstring(L"Style: ") + styleName + L" · Theme: " + ActiveThemeLabel();
+    if (TransparencyMode()) summary += L" · " + std::to_wstring(TransparencyDensity()) + L"% opacity";
+    Write(panel.summary, summary);
 }
 
 void ChangeLevel(WPARAM w, HWND slider);
@@ -1230,6 +1242,7 @@ void LayoutSearchControls() {
     const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, SearchMaxRows);
     const int listH = rows * SearchRowHeight;
     const int W = SearchWidth;
+    const int rightEdge = W - PageGutter;
     const int btnY = SearchListTop + listH + 18;
     const int H = SearchPageHeight(rows);
 
@@ -1237,15 +1250,15 @@ void LayoutSearchControls() {
         auto move = [](HWND w, int x, int y, int cw, int ch) {
             if (w) SetWindowPos(w, nullptr, Px(x), Px(y), Px(cw), Px(ch), SWP_NOZORDER | SWP_NOACTIVATE);
         };
-        move(panel.title, 52, 8, 158, 22);
-        move(panel.summary, 52, 29, 158, 16);
-        move(Item(SearchBrowserBtn), 218, 13, 100, 26);
-        move(Item(Settings), 324, 13, 88, 26);
-        move(Item(SearchBox), 53, SearchFieldTop + 10, W - 79, 18);
+        move(panel.title, 52, 8, 134, 22);
+        move(panel.summary, 52, 29, 134, 16);
+        move(Item(SearchBrowserBtn), 192, 13, 94, 26);
+        move(Item(Settings), rightEdge - 88, 13, 88, 26);
+        move(Item(SearchBox), 50, SearchFieldTop + 10, rightEdge - 60, 18);
         move(Item(Devices), 20, SearchListTop + 5, W - 40, listH);
-        move(Item(Primary), 16, btnY, 84, 30);
-        move(Item(OpenTerminal), 106, btnY, 104, 30);
-        move(panel.status, PageGutter, btnY + 37, W - 2 * PageGutter, 16);
+        move(Item(Primary), PageGutter, btnY, 72, 26);
+        move(Item(OpenTerminal), 94, btnY, 90, 26);
+        move(panel.status, 190, btnY + 5, rightEdge - 190, 16);
         panel.searchLayoutW = W;
         panel.searchLayoutH = H;
         if (panel.panelW != W || panel.panelH != H) {
@@ -1512,6 +1525,7 @@ void RefreshDevices(bool scan, std::wstring after = {}, bool quiet = false) {
                 auto wifi = GetWifi(scan, *cancel);
                 return [radio, hotspot = std::move(hotspot), wifi = std::move(wifi), after]() mutable {
                     panel.radio = radio;
+                    panel.wifiOverviewRadio = radio;
                     panel.hotspot = std::move(hotspot);
                     panel.wifi = wifi;
                     Populate();
@@ -1523,6 +1537,7 @@ void RefreshDevices(bool scan, std::wstring after = {}, bool quiet = false) {
             if (!*cancel && radio != RadioState::Off) devices = GetBluetooth();
             return [radio, devices = std::move(devices), after] {
                 panel.radio = radio;
+                panel.btOverviewRadio = radio;
                 panel.bluetooth = devices;
                 Populate();
                 Status(!after.empty() ? after : radio == RadioState::Off ? L"Bluetooth is off." :
@@ -1607,7 +1622,7 @@ void ClearField() {
 void InvalidatePromptFrame() {
     RECT box = panel.page == Page::Search
         ? RECT{ Px(14), Px(SearchFieldTop - 2), Px(panel.panelW - 14), Px(SearchFieldTop + SearchFieldHeight + 2) }
-        : RECT{ Px(26), Px(94), Px(PanelWidth - 26), Px(132) };
+        : RECT{ Px(26), Px(94), Px(RightEdge - 10), Px(132) };
     InvalidateRect(panel.window, &box, FALSE);
 }
 
@@ -1652,8 +1667,8 @@ void OpenPrompt(const std::wstring& message, bool input, bool remember, const wc
     }
     if (remember) Button(Remember, L"Remember this network", 28, 142, 210, 28);
     const int actionY = input ? 184 : 108;
-    Button(Submit, submit, 28, actionY, 118, 30);
-    Button(Cancel, L"Cancel", 154, actionY, 96, 30);
+    Button(Submit, submit, 28, actionY, 118, 28);
+    Button(Cancel, L"Cancel", 154, actionY, 96, 28);
     if (!input) if (HWND cancel = Item(Cancel)) SetFocus(cancel);
     InvalidateRect(panel.window, nullptr, HighContrast());
 }
@@ -1825,14 +1840,14 @@ void SetupPage(Page page) {
     const wchar_t* title = L"Quick Controls";
     int titleWidth = panel.panelW - 68;
     switch (page) {
-    case Page::Wifi: title = L"Wi-Fi"; titleWidth = 214; break;
-    case Page::Bluetooth: title = L"Bluetooth"; titleWidth = 214; break;
-    case Page::Sound: title = L"Sound"; titleWidth = 208; break;
-    case Page::Display: title = L"Display"; titleWidth = 208; break;
-    case Page::Notch: title = L"Notch"; titleWidth = 304; break;
-    case Page::Search: title = L"Search"; titleWidth = 158; break;
-    case Page::SearchSettings: title = L"Search settings"; titleWidth = 304; break;
-    case Page::Layout: title = L"Customize buttons"; titleWidth = 184; break;
+    case Page::Wifi: title = L"Wi-Fi"; titleWidth = 190; break;
+    case Page::Bluetooth: title = L"Bluetooth"; titleWidth = 190; break;
+    case Page::Sound: title = L"Sound"; titleWidth = 184; break;
+    case Page::Display: title = L"Display"; titleWidth = 184; break;
+    case Page::Notch: title = L"Notch"; titleWidth = 288; break;
+    case Page::Search: title = L"Search"; titleWidth = 134; break;
+    case Page::SearchSettings: title = L"Search settings"; titleWidth = 288; break;
+    case Page::Layout: title = L"Customize buttons"; titleWidth = 172; break;
     default: break;
     }
     if (!overview) Button(Back, L"Back", PageGutter, 12, 28, 28);
@@ -1842,7 +1857,9 @@ void SetupPage(Page page) {
         : Add(WC_STATICW, L"",
               SS_NOPREFIX | SS_ENDELLIPSIS, 0, 52, 29, titleWidth, 16);
     if (panel.summary) SendMessageW(panel.summary, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
-    panel.status = Add(WC_STATICW, L"", SS_NOPREFIX | SS_ENDELLIPSIS, StatusText,
+    panel.status = Add(WC_STATICW, L"",
+                       SS_NOPREFIX | SS_ENDELLIPSIS | (page == Page::Search ? SS_RIGHT : 0),
+                       StatusText,
                        overview ? OverviewGutter : PageGutter, panel.panelH - 22,
                        panel.panelW - (overview ? 2 * OverviewGutter + CustomizeWidth + 8 : 2 * PageGutter), 16);
     if (panel.status) SendMessageW(panel.status, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
@@ -1862,29 +1879,36 @@ void SetupPage(Page page) {
             }
         }
         Button(Customize, L"Customize", panel.panelW - OverviewGutter - CustomizeWidth,
-               panel.panelH - 26, CustomizeWidth, 24);
+               panel.panelH - 27, CustomizeWidth, 26);
         Status(L"Quick Controls");
         UpdateHotspotButton();
         if (!Busy()) {
             Start([](const auto&) -> Completion {
                 auto hs = GetHotspot();
-                return [hs = std::move(hs)]() mutable {
+                RadioState wifi = RadioState::Unknown, bt = RadioState::Unknown;
+                try { wifi = GetRadio(RadioKind::WiFi); } catch (...) {}
+                try { bt = GetRadio(RadioKind::Bluetooth); } catch (...) {}
+                return [hs = std::move(hs), wifi, bt]() mutable {
                     if (panel.page != Page::Overview) return;
                     panel.hotspot = std::move(hs);
+                    panel.wifiOverviewRadio = wifi;
+                    panel.btOverviewRadio = bt;
                     UpdateHotspotButton();
+                    if (HWND w = Item(WifiTab)) InvalidateRect(w, nullptr, FALSE);
+                    if (HWND b = Item(BluetoothTab)) InvalidateRect(b, nullptr, FALSE);
                 };
             });
         }
         break;
     case Page::Layout: {
-        Button(ResetLayout, L"Reset layout", 244, 13, 112, 26);
+        Button(ResetLayout, L"Reset layout", RightEdge - 108, 13, 108, 26);
         const auto defaults = ButtonLayout::Defaults();
         Enable(ResetLayout, Layout().header != defaults.header || Layout().controls != defaults.controls);
         Write(panel.summary, L"Drag buttons to rearrange them.");
-        SectionLabel(L"Notch header", 18, HeaderY - 23, 200);
+        SectionLabel(L"Notch header", 18, HeaderY - 23, 190);
         const auto count = std::to_wstring(Layout().header.size()) + L" / " +
             std::to_wstring(ButtonLayout::MaxHeader) + L" slots used";
-        if (auto capacity = Add(WC_STATICW, count.c_str(), SS_RIGHT | SS_NOPREFIX, 0, 234, HeaderY - 23, 120, 16)) {
+        if (auto capacity = Add(WC_STATICW, count.c_str(), SS_RIGHT | SS_NOPREFIX, 0, RightEdge - 122, HeaderY - 23, 120, 16)) {
             SendMessageW(capacity, WM_SETFONT, reinterpret_cast<WPARAM>(panel.support), TRUE);
             panel.sectionLabels.push_back(capacity);
         }
@@ -1904,15 +1928,16 @@ void SetupPage(Page page) {
     }
     case Page::Wifi:
     case Page::Bluetooth: {
-        Button(Refresh, L"Refresh", 274, 13, 82, 26);
+        Button(Refresh, L"Refresh", RightEdge - 82, 13, 82, 26);
         if (page == Page::Wifi) {
-            Button(RadioToggle, L"Wi-Fi", PageGutter, 62, 166, 52);
-            Button(HotspotToggle, L"Hotspot", 190, 62, 166, 52);
+            constexpr int halfW = (CardWidth - 8) / 2;
+            Button(RadioToggle, L"Wi-Fi", PageGutter, 62, halfW, 52);
+            Button(HotspotToggle, L"Hotspot", PageGutter + halfW + 8, 62, CardWidth - halfW - 8, 52);
             UpdateHotspotButton();
-            SectionLabel(L"Nearby networks", 18, 122, 336);
+            SectionLabel(L"Nearby networks", 18, 122, CardWidth - 4);
         } else {
             Button(RadioToggle, L"Bluetooth", PageGutter, 62, CardWidth, 52);
-            SectionLabel(L"Devices", 18, 122, 336);
+            SectionLabel(L"Devices", 18, 122, CardWidth - 4);
         }
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
@@ -1921,8 +1946,8 @@ void SetupPage(Page page) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, page == Page::Wifi ? L"Connect" : L"Pair device", PageGutter, 264, 174, 30);
-        Button(Settings, L"Windows settings", 216, 264, 140, 30);
+        Button(Primary, page == Page::Wifi ? L"Connect" : L"Pair device", PageGutter, 262, 166, 28);
+        Button(Settings, L"Windows settings", 190, 262, RightEdge - 190, 28);
         UpdateRadio();
         UpdateSelection();
         if (page == Page::Wifi) {
@@ -1934,15 +1959,15 @@ void SetupPage(Page page) {
         break;
     }
     case Page::Sound: {
-        Button(Settings, L"Settings", 268, 13, 88, 26);
-        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 196, 71, 70, 18);
+        Button(Settings, L"Settings", RightEdge - 88, 13, 88, 26);
+        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, RightEdge - 156, 71, 70, 18);
         if (panel.percent) SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.percentFont ? panel.percentFont : panel.font), TRUE);
-        Button(Mute, L"Mute", 274, 68, 70, 24);
-        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 102, 300, 30)) {
+        Button(Mute, L"Mute", RightEdge - 80, 68, 68, 24);
+        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 102, RightEdge - 64, 30)) {
             SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SetWindowSubclass(slider, SliderProc, 1, 0);
         }
-        SectionLabel(L"Output devices", 18, 151, 336);
+        SectionLabel(L"Output devices", 18, 151, CardWidth - 4);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             Devices, 20, 174, CardWidth - 8, 105);
@@ -1955,10 +1980,10 @@ void SetupPage(Page page) {
         break;
     }
     case Page::Display: {
-        Button(Settings, L"Settings", 268, 13, 88, 26);
-        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, 274, 73, 70, 18);
+        Button(Settings, L"Settings", RightEdge - 88, 13, 88, 26);
+        panel.percent = Add(WC_STATICW, L"", SS_NOPREFIX | SS_RIGHT, PercentText, RightEdge - 82, 73, 70, 18);
         if (panel.percent) SendMessageW(panel.percent, WM_SETFONT, reinterpret_cast<WPARAM>(panel.percentFont ? panel.percentFont : panel.font), TRUE);
-        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 103, 300, 30)) {
+        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 103, RightEdge - 64, 30)) {
             SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SetWindowSubclass(slider, SliderProc, 1, 0);
             if (panel.brightness) {
@@ -1978,21 +2003,29 @@ void SetupPage(Page page) {
         const auto style = shell::Setting(L"ilha_estilo", L"notch");
         panel.activeStyle = style == L"ilha" ? StylePill : style == L"notificacao" ? StyleActivity : StyleNotch;
         UpdateNotchHeader();
-        SectionLabel(L"Island shape", 18, 60, 336);
-        Button(StyleNotch, L"Notch", 20, 82, 106, 34);
-        Button(StylePill, L"Pill", 130, 82, 106, 34);
-        Button(StyleActivity, L"Activity only", 240, 82, 112, 34);
-        SectionLabel(L"Preferences", 18, 128, 336);
-        Button(Themes, L"Theme", 20, 152, 332, 38);
-        Button(AutoHide, L"Auto-hide", 20, 193, 332, 38);
-        Button(SearchSettingsBtn, L"Search & browser", 20, 234, 332, 38);
-        Status(L"Ctrl+Alt+N hides or shows the notch.");
+        SectionLabel(L"Island shape", 18, 56, CardWidth - 4);
+        Button(StyleNotch, L"Notch", 20, 78, 92, 32);
+        Button(StylePill, L"Pill", 116, 78, 86, 32);
+        Button(StyleActivity, L"Activity only", 206, 78, 130, 32);
+        SectionLabel(L"Preferences", 18, 122, CardWidth - 4);
+        Button(Themes, L"Theme", 20, 144, CardWidth - 8, 36);
+        Button(AutoHide, L"Auto-hide", 20, 183, CardWidth - 8, 36);
+        Button(SearchSettingsBtn, L"Search & browser", 20, 222, CardWidth - 8, 36);
+        Button(ClickThroughToggle, L"Click-through", 20, 261, CardWidth - 8, 36);
+        SectionLabel(L"Transparency", 18, 310, CardWidth - 4);
+        Button(TransparencyToggle, L"Transparency mode", 20, 332, CardWidth - 8, 36);
+        if (HWND slider = Add(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS, Level, 52, 371, RightEdge - 64, 30)) {
+            SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SetWindowSubclass(slider, SliderProc, 1, 0);
+            SetSliderPosition(TransparencyDensity());
+        }
+        Status(L"Hold Alt to hide notch  ·  Ctrl+Alt+N toggles");
         break;
     }
     case Page::Search: {
-        Button(SearchBrowserBtn, L"Default", 218, 13, 100, 26);
-        Button(Settings, L"Settings", 324, 13, 88, 26);
-        HWND edit = Add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, SearchBox, 53, SearchFieldTop + 10, SearchWidth - 79, 18);
+        Button(SearchBrowserBtn, L"Default", 192, 13, 94, 26);
+        Button(Settings, L"Settings", SearchWidth - PageGutter - 88, 13, 88, 26);
+        HWND edit = Add(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, SearchBox, 50, SearchFieldTop + 10, SearchWidth - PageGutter - 60, 18);
         if (edit) SetWindowSubclass(edit, SearchEditProc, 1, 0);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
@@ -2001,8 +2034,9 @@ void SetupPage(Page page) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, L"Open", PageGutter, SearchListTop + SearchRowHeight * SearchMaxRows + 18, 84, 30);
-        Button(OpenTerminal, L"Open in terminal", 106, SearchListTop + SearchRowHeight * SearchMaxRows + 18, 104, 30);
+        const int searchBtnY = SearchListTop + SearchRowHeight * SearchMaxRows + 18;
+        Button(Primary, L"Open", PageGutter, searchBtnY, 72, 26);
+        Button(OpenTerminal, L"Open in terminal", 94, searchBtnY, 90, 26);
         WarmSearchCache();
         UpdateSearchHeader();
         RefreshSearchList(true);
@@ -2015,11 +2049,11 @@ void SetupPage(Page page) {
         break;
     }
     case Page::SearchSettings: {
-        SectionLabel(L"Global shortcut", 18, 60, 336);
-        Button(HotkeyPreset1, L"Alt+Space", 20, 82, 98, 32);
-        Button(HotkeyPreset2, L"Ctrl+Alt+Space", 122, 82, 130, 32);
-        Button(HotkeyCapture, L"Custom shortcut", 256, 82, 96, 32);
-        SectionLabel(L"Open web links with", 18, 126, 336);
+        SectionLabel(L"Global shortcut", 18, 60, CardWidth - 4);
+        Button(HotkeyPreset1, L"Alt+Space", 20, 82, 92, 32);
+        Button(HotkeyPreset2, L"Ctrl+Alt+Space", 116, 82, 124, 32);
+        Button(HotkeyCapture, L"Custom shortcut", 244, 82, 92, 32);
+        SectionLabel(L"Open web links with", 18, 126, CardWidth - 4);
         HWND list = Add(WC_LISTBOXW, L"",
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             Devices, 20, 148, CardWidth - 8, 96);
@@ -2027,9 +2061,9 @@ void SetupPage(Page page) {
             SetWindowSubclass(list, ListProc, 1, 0);
             if (!HighContrast()) SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
         }
-        Button(Primary, L"Use app", PageGutter, 256, 94, 30);
-        Button(BrowseBrowser, L"Browse .exe…", 116, 256, 126, 30);
-        Button(FallbackEngine, L"Google", 248, 256, 108, 30);
+        Button(Primary, L"Use app", PageGutter, 254, 88, 28);
+        Button(BrowseBrowser, L"Browse .exe…", 110, 254, 120, 28);
+        Button(FallbackEngine, L"Google", 236, 254, RightEdge - 236, 28);
         UpdateHotkeyButtons();
         PopulateBrowsers();
         Status(L"Shortcuts: yt, gpt, opus, g, gh, ddg, w, maps, r");
@@ -2273,6 +2307,16 @@ void ChangeLevel(WPARAM w, HWND slider) {
         Write(panel.percent, std::to_wstring(value) + L"%");
         panel.pendingBrightness = value;
         FlushBrightness(LOWORD(w) != TB_THUMBTRACK);
+    } else if (panel.page == Page::Notch) {
+        if (!TransparencyMode()) {
+            SetTransparencyMode(true);
+            RECT iconBox{ Px(26), Px(374), Px(50), Px(398) };
+            InvalidateRect(panel.window, &iconBox, FALSE);
+        }
+        SetTransparencyDensity(value);
+        UpdateNotchHeader();
+        if (HWND btn = Item(TransparencyToggle)) InvalidateRect(btn, nullptr, FALSE);
+        InvalidateRect(slider, nullptr, FALSE);
     }
 }
 
@@ -2405,6 +2449,23 @@ void Command(int id, int notify) {
         panel.modalOpen = false;
         if (HWND btn = Item(AutoHide)) InvalidateRect(btn, nullptr, FALSE);
         break;
+    case ClickThroughToggle: {
+        const bool next = !ClickThrough();
+        SetClickThrough(next);
+        if (HWND btn = Item(ClickThroughToggle)) InvalidateRect(btn, nullptr, FALSE);
+        Status(next ? L"Click-through on  ·  Use Ctrl+Alt+N or Tray to control." : L"Hold Alt to hide notch  ·  Ctrl+Alt+N toggles");
+        break;
+    }
+    case TransparencyToggle: {
+        const bool next = !TransparencyMode();
+        SetTransparencyMode(next);
+        UpdateNotchHeader();
+        RECT iconBox{ Px(26), Px(374), Px(50), Px(398) };
+        InvalidateRect(panel.window, &iconBox, FALSE);
+        if (HWND btn = Item(TransparencyToggle)) InvalidateRect(btn, nullptr, FALSE);
+        if (HWND slider = Item(Level)) InvalidateRect(slider, nullptr, FALSE);
+        break;
+    }
     case StyleNotch:
     case StylePill:
     case StyleActivity:
@@ -2490,10 +2551,28 @@ LRESULT DrawListItem(const DRAWITEMSTRUCT& item) {
                 const D2D1_COLOR_F glyphInk = selected && Leopard()
                     ? D2D1::ColorF(1, 1, 1, 0.98f)
                     : coloredBadge ? accent : D2D1::ColorF(0.86f, 0.88f, 0.92f, 0.92f);
-                const std::string_view svg = meta.glyph == 0xE701 ? ButtonPath(WifiTab)
-                    : meta.glyph == 0xE702 ? ButtonPath(BluetoothTab)
-                    : meta.glyph == 0xE7F5 ? ButtonPath(SoundTab) : std::string_view{};
-                DrawIconBadge(rt, br, badgeBox, badgeFill, svg, meta.glyph, glyphInk, badgeS / 2.f);
+                auto glyphSvg = [&](wchar_t g) -> std::string_view {
+                    switch (g) {
+                    case 0xE701: return ButtonPath(WifiTab);
+                    case 0xE702: return ButtonPath(BluetoothTab);
+                    case 0xE7F5:
+                    case 0xE767: return vector_icons::Sound;
+                    case 0xE706: return vector_icons::Display;
+                    case 0xE704: return ButtonPath(HotspotToggle);
+                    case 0xE9E9: return ButtonPath(NotchTab);
+                    case 0xE713: return vector_icons::Gear;
+                    case 0xE916: return vector_icons::Timer;
+                    case 0xE7B8: return vector_icons::Shelf;
+                    case 0xE9D9: return vector_icons::System;
+                    case 0xE8B7: return vector_icons::Folder;
+                    case 0xE8A5: return vector_icons::File;
+                    case 0xE774: return vector_icons::Globe;
+                    case 0xE8EF: return vector_icons::Calc;
+                    case 0xE71D: return vector_icons::AppWindow;
+                    default: return {};
+                    }
+                };
+                DrawIconBadge(rt, br, badgeBox, badgeFill, glyphSvg(meta.glyph), meta.glyph, glyphInk, badgeS / 2.f);
                 leftEdge = badgeBox.right + 9.f;
             }
 
@@ -2660,7 +2739,8 @@ ButtonRole RoleForButton(UINT id, bool editorButton) {
     if (id == RadioToggle || id == HotspotToggle) return ButtonRole::ToggleCard;
     if (id == StyleNotch || id == StylePill || id == StyleActivity ||
         id == HotkeyPreset1 || id == HotkeyPreset2 || id == HotkeyCapture) return ButtonRole::Segment;
-    if (panel.page == Page::Notch && (id == Themes || id == AutoHide || id == SearchSettingsBtn))
+    if (panel.page == Page::Notch && (id == Themes || id == AutoHide || id == SearchSettingsBtn ||
+                                      id == ClickThroughToggle || id == TransparencyToggle))
         return ButtonRole::SettingsRow;
     if (id == Remember) return ButtonRole::CheckboxRow;
     if (id == Mute) return ButtonRole::MutePill;
@@ -2684,6 +2764,10 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     }
     const bool hotspotSelected = (panel.page == Page::Overview || panel.page == Page::Wifi) &&
         item.CtlID == HotspotToggle && panel.hotspot.state == HotspotState::On;
+    const bool overviewWifiOn = panel.page == Page::Overview && item.CtlID == WifiTab &&
+        panel.wifiOverviewRadio == RadioState::On;
+    const bool overviewBtOn = panel.page == Page::Overview && item.CtlID == BluetoothTab &&
+        panel.btOverviewRadio == RadioState::On;
     const bool editorButton = panel.page == Page::Layout && item.CtlID >= LayoutFirst &&
         item.CtlID - LayoutFirst < Actions.size();
     const auto editorAction = editorButton ? static_cast<Action>(item.CtlID - LayoutFirst) : Action::Count;
@@ -2692,8 +2776,9 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
     const auto caption = labeled ? ButtonCaption(item.hwndItem, id, editorAction) : std::wstring{};
     const bool lyricsEnabled = id == Lyrics && shell::Setting(L"lyrics", L"1") != L"0";
     const bool selected = static_cast<int>(id) == panel.activeStyle || hotkeySelected || hotspotSelected ||
-        (id == RadioToggle && panel.radio == RadioState::On) || (id == Mute && panel.audio.muted) ||
-        (id == Remember && panel.remember) || lyricsEnabled;
+        overviewWifiOn || overviewBtOn || (id == RadioToggle && panel.radio == RadioState::On) ||
+        (id == Mute && panel.audio.muted) || (id == Remember && panel.remember) || lyricsEnabled ||
+        (id == ClickThroughToggle && ClickThrough()) || (id == TransparencyToggle && TransparencyMode());
     const auto& rect = item.rcItem;
     const int widthPx = rect.right - rect.left;
     const int heightPx = rect.bottom - rect.top;
@@ -2860,30 +2945,55 @@ LRESULT DrawButton(const DRAWITEMSTRUCT& item) {
                 br->SetColor(D2D1::ColorF(1, 1, 1, bgAlpha));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(full, rRad, rRad), br);
             }
+            const D2D1_COLOR_F teal = D2D1::ColorF(0.20f, 0.78f, 0.90f, 1.f);
+            const D2D1_COLOR_F indigo = D2D1::ColorF(0.37f, 0.36f, 0.90f, 1.f);
             const D2D1_COLOR_F badgeColor = id == Themes ? AccentPurple()
-                : id == AutoHide ? AccentAmber() : AccentBlue();
+                : id == AutoHide ? AccentAmber()
+                : id == ClickThroughToggle ? indigo
+                : id == TransparencyToggle ? teal : AccentBlue();
             const float badgeS = 24.f;
             const float badgeY = (hDip - badgeS) / 2.f;
             DrawIconBadge(rt, br, D2D1::RectF(10.f, badgeY, 10.f + badgeS, badgeY + badgeS),
                           badgeColor, path, 0, D2D1::ColorF(1, 1, 1, 0.98f), Leopard() ? 6.f : 7.f);
-            const std::wstring rightVal = id == Themes ? ActiveThemeLabel()
-                : id == AutoHide ? ActiveAutoHideLabel()
-                : FormatHotkey(SearchHotkey().modifiers, SearchHotkey().vk);
-            const float chevLeft = wDip - 22.f;
-            br->SetColor(D2DColor(Secondary));
-            DrawSvgIcon(rt, br, ButtonPath(ChevronRight), D2D1::RectF(chevLeft, 0, wDip - 6.f, hDip),
-                        panel.canvas.factory.get(), panel.canvas.icons, 13.f, 2.f);
-            float valW = 0.f;
-            if (panel.canvas.tfSupport && !rightVal.empty()) {
-                valW = std::min(120.f, std::ceil(ui::TextWidth(panel.canvas.tfSupport.get(), rightVal)) + 6.f);
-                panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                DrawD2DText(rt, br, panel.canvas.tfSupport.get(), rightVal,
-                            D2D1::RectF(chevLeft - valW - 4.f, 0, chevLeft - 2.f, hDip), D2DColor(Secondary));
+            float rightBound = wDip - 22.f;
+            if (id == ClickThroughToggle || id == TransparencyToggle) {
+                const float swW = 30.f, swH = 16.f;
+                const float swX = wDip - 10.f - swW;
+                const float swY = (hDip - swH) / 2.f;
+                const D2D1_COLOR_F swColor = id == TransparencyToggle ? teal : indigo;
+                DrawToggleSwitch(rt, br, D2D1::RectF(swX, swY, swX + swW, swY + swH), selectB, swColor);
+                float valW = 0.f;
+                if (id == TransparencyToggle && panel.canvas.tfSupport) {
+                    const std::wstring pctLabel = TransparencyMode()
+                        ? std::to_wstring(TransparencyDensity()) + L"%" : L"Off";
+                    valW = std::min(54.f, std::ceil(ui::TextWidth(panel.canvas.tfSupport.get(), pctLabel)) + 6.f);
+                    panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    DrawD2DText(rt, br, panel.canvas.tfSupport.get(), pctLabel,
+                                D2D1::RectF(swX - valW - 8.f, 0, swX - 8.f, hDip),
+                                TransparencyMode() ? D2D1::ColorF(0.45f, 0.88f, 0.98f, 0.98f) : D2DColor(Secondary));
+                }
+                rightBound = swX - valW - 12.f;
+            } else {
+                const std::wstring rightVal = id == Themes ? ActiveThemeLabel()
+                    : id == AutoHide ? ActiveAutoHideLabel()
+                    : FormatHotkey(SearchHotkey().modifiers, SearchHotkey().vk);
+                const float chevLeft = wDip - 22.f;
+                br->SetColor(D2DColor(Secondary));
+                DrawSvgIcon(rt, br, ButtonPath(ChevronRight), D2D1::RectF(chevLeft, 0, wDip - 6.f, hDip),
+                            panel.canvas.factory.get(), panel.canvas.icons, 13.f, 2.f);
+                float valW = 0.f;
+                if (panel.canvas.tfSupport && !rightVal.empty()) {
+                    valW = std::min(120.f, std::ceil(ui::TextWidth(panel.canvas.tfSupport.get(), rightVal)) + 6.f);
+                    panel.canvas.tfSupport->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    DrawD2DText(rt, br, panel.canvas.tfSupport.get(), rightVal,
+                                D2D1::RectF(chevLeft - valW - 4.f, 0, chevLeft - 2.f, hDip), D2DColor(Secondary));
+                }
+                rightBound = chevLeft - valW - 10.f;
             }
             if (panel.canvas.tfRowTitle) {
                 panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), caption,
-                            D2D1::RectF(10.f + badgeS + 10.f, 0, chevLeft - valW - 10.f, hDip), D2DColor(Foreground));
+                            D2D1::RectF(10.f + badgeS + 10.f, 0, rightBound, hDip), D2DColor(Foreground));
             }
         } else if (role == ButtonRole::CheckboxRow) {
             const float rRad = Leopard() ? 4.f : 7.f;
@@ -3104,12 +3214,13 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
                 br->SetColor(D2D1::ColorF(1, 1, 1, 0.65f));
                 rt->DrawEllipse(D2D1::Ellipse({ center, centerY }, knob - 0.5f, knob - 0.5f), br, 0.8f);
             } else {
-                const bool mutedSound = panel.page == Page::Sound && panel.audio.muted;
-                br->SetColor(mutedSound ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(1, 1, 1, 0.94f));
+                const bool dimmedTrack = (panel.page == Page::Sound && panel.audio.muted) ||
+                    (panel.page == Page::Notch && !TransparencyMode());
+                br->SetColor(dimmedTrack ? D2D1::ColorF(1, 1, 1, 0.28f) : D2D1::ColorF(1, 1, 1, 0.94f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, halfTrack, halfTrack), br);
                 br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
                 rt->FillEllipse(D2D1::Ellipse({ center, centerY + 0.5f }, knob + 0.8f, knob + 0.8f), br);
-                br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+                br->SetColor(dimmedTrack ? D2D1::ColorF(0.72f, 0.75f, 0.80f, 1.f) : D2D1::ColorF(1, 1, 1, 1));
                 rt->FillEllipse(D2D1::Ellipse({ center, centerY }, knob, knob), br);
             }
         }
@@ -3127,15 +3238,16 @@ LRESULT DrawSlider(const NMCUSTOMDRAW& draw) {
 }
 
 D2D1_RECT_F ListFrameRect() {
-    if (panel.page == Page::Sound) return D2D1::RectF(16.f, 169.f, 356.f, 285.f);
+    const float right = static_cast<float>(RightEdge);
+    if (panel.page == Page::Sound) return D2D1::RectF(16.f, 169.f, right, 285.f);
     if (panel.page == Page::Search) {
         const int rows = std::clamp(static_cast<int>(panel.searchItems.size()), 1, SearchMaxRows);
         return D2D1::RectF(16.f, static_cast<float>(SearchListTop),
                            static_cast<float>(SearchWidth - 16),
                            static_cast<float>(SearchListTop + rows * SearchRowHeight + 10));
     }
-    if (panel.page == Page::SearchSettings) return D2D1::RectF(16.f, 143.f, 356.f, 249.f);
-    return D2D1::RectF(16.f, 139.f, 356.f, 255.f);
+    if (panel.page == Page::SearchSettings) return D2D1::RectF(16.f, 143.f, right, 249.f);
+    return D2D1::RectF(16.f, 139.f, right, 255.f);
 }
 
 void PaintContainers(HDC target) {
@@ -3169,7 +3281,7 @@ void PaintContainers(HDC target) {
             const bool focused = GetFocus() == field;
             RECT box = panel.page == Page::Search
                 ? RECT{ Px(16), Px(SearchFieldTop), Px(SearchWidth - 16), Px(SearchFieldTop + SearchFieldHeight) }
-                : RECT{ Px(28), Px(96), Px(344), Px(130) };
+                : RECT{ Px(28), Px(96), Px(RightEdge - 12), Px(130) };
             FrameRect(target, &box, GetSysColorBrush(focused ? COLOR_HIGHLIGHT : COLOR_WINDOWFRAME));
         }
         return;
@@ -3177,13 +3289,8 @@ void PaintContainers(HDC target) {
 
     if (auto* rt = BeginCanvas(widthPx, heightPx, contrast ? GetSysColor(COLOR_WINDOW) : panel.surface)) {
         auto* br = panel.canvas.brush.get();
-        const float wDip = Dip(widthPx);
         const float cardRad = CardRadius();
-
-        // Shared inner-page header hairline divider
-        br->SetColor(contrast ? D2DColor(GetSysColor(COLOR_WINDOWFRAME))
-            : D2D1::ColorF(1, 1, 1, Leopard() ? 0.16f : 0.09f));
-        rt->DrawLine(D2D1::Point2F(16.f, HeaderDividerY + 0.5f), D2D1::Point2F(wDip - 16.f, HeaderDividerY + 0.5f), br, 1.f);
+        const float right = static_cast<float>(RightEdge);
 
         if (panel.page == Page::Layout) {
             auto zone = [&](bool header, int top, int rows) {
@@ -3230,7 +3337,7 @@ void PaintContainers(HDC target) {
 
         if (panel.promptVisible) {
             const float promptBottom = panel.promptHasInput ? 228.f : 154.f;
-            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, promptBottom), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, right, promptBottom), cardRad, CardFillPct, 0.15f, false);
             DrawIconBadge(rt, br, D2D1::RectF(28.f, 70.f, 48.f, 90.f),
                           D2D1::ColorF(AccentBlue().r, AccentBlue().g, AccentBlue().b, 0.22f),
                           panel.promptHasInput ? LockIconPath : ButtonPath(BluetoothTab), 0,
@@ -3239,12 +3346,12 @@ void PaintContainers(HDC target) {
                 panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(),
                             panel.promptHasInput ? L"Security verification" : L"Device confirmation",
-                            D2D1::RectF(56.f, 70.f, 340.f, 90.f), D2DColor(Foreground));
+                            D2D1::RectF(56.f, 70.f, right - 16.f, 90.f), D2DColor(Foreground));
             }
             if (panel.promptHasInput) {
                 HWND field = Item(Password);
                 const bool focused = field && GetFocus() == field;
-                const D2D1_RECT_F fieldRect = D2D1::RectF(28.f, 96.f, 344.f, 130.f);
+                const D2D1_RECT_F fieldRect = D2D1::RectF(28.f, 96.f, right - 12.f, 130.f);
                 const float fRad = Leopard() ? 5.f : 9.f;
                 br->SetColor(D2DColor(ChipFill(8)));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(fieldRect, fRad, fRad), br);
@@ -3259,17 +3366,17 @@ void PaintContainers(HDC target) {
         }
 
         if (panel.page == Page::Sound) {
-            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, 144.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, right, 144.f), cardRad, CardFillPct, 0.15f, false);
             if (panel.canvas.tfRowTitle) {
                 panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), L"Output volume",
-                            D2D1::RectF(28.f, 70.f, 190.f, 90.f), D2DColor(Foreground));
+                            D2D1::RectF(28.f, 70.f, 180.f, 90.f), D2DColor(Foreground));
             }
             br->SetColor(panel.audio.muted ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(1, 1, 1, 0.82f));
             DrawSvgIcon(rt, br, ButtonPath(SoundTab), D2D1::RectF(28.f, 107.f, 48.f, 127.f),
                         panel.canvas.factory.get(), panel.canvas.icons, 16.f, 1.9f);
         } else if (panel.page == Page::Display) {
-            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, 356.f, 150.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 62.f, right, 150.f), cardRad, CardFillPct, 0.15f, false);
             if (panel.canvas.tfRowTitle) {
                 panel.canvas.tfRowTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 DrawD2DText(rt, br, panel.canvas.tfRowTitle.get(), L"Display brightness",
@@ -3279,13 +3386,18 @@ void PaintContainers(HDC target) {
             DrawSvgIcon(rt, br, SunIconPath, D2D1::RectF(28.f, 108.f, 48.f, 128.f),
                         panel.canvas.factory.get(), panel.canvas.icons, 17.f, 1.9f);
         } else if (panel.page == Page::Notch) {
-            DrawCard(rt, br, D2D1::RectF(16.f, 78.f, 356.f, 120.f), cardRad, CardFillPct, 0.15f, false);
-            DrawCard(rt, br, D2D1::RectF(16.f, 146.f, 356.f, 278.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 74.f, right, 114.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 140.f, right, 302.f), cardRad, CardFillPct, 0.15f, false);
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.09f));
-            rt->DrawLine(D2D1::Point2F(56.f, 191.5f), D2D1::Point2F(344.f, 191.5f), br, 1.f);
-            rt->DrawLine(D2D1::Point2F(56.f, 232.5f), D2D1::Point2F(344.f, 232.5f), br, 1.f);
+            rt->DrawLine(D2D1::Point2F(56.f, 181.5f), D2D1::Point2F(right - 12.f, 181.5f), br, 1.f);
+            rt->DrawLine(D2D1::Point2F(56.f, 220.5f), D2D1::Point2F(right - 12.f, 220.5f), br, 1.f);
+            rt->DrawLine(D2D1::Point2F(56.f, 259.5f), D2D1::Point2F(right - 12.f, 259.5f), br, 1.f);
+            DrawCard(rt, br, D2D1::RectF(16.f, 328.f, right, 412.f), cardRad, CardFillPct, 0.15f, false);
+            br->SetColor(TransparencyMode() ? D2D1::ColorF(0.45f, 0.88f, 0.98f, 0.92f) : D2D1::ColorF(1, 1, 1, 0.40f));
+            DrawSvgIcon(rt, br, ButtonPath(TransparencyToggle), D2D1::RectF(28.f, 376.f, 48.f, 396.f),
+                        panel.canvas.factory.get(), panel.canvas.icons, 16.f, 1.9f);
         } else if (panel.page == Page::SearchSettings) {
-            DrawCard(rt, br, D2D1::RectF(16.f, 78.f, 356.f, 118.f), cardRad, CardFillPct, 0.15f, false);
+            DrawCard(rt, br, D2D1::RectF(16.f, 78.f, right, 118.f), cardRad, CardFillPct, 0.15f, false);
         } else if (panel.page == Page::Search) {
             HWND field = Item(SearchBox);
             const bool focused = field && GetFocus() == field;
@@ -3293,7 +3405,7 @@ void PaintContainers(HDC target) {
                                                       static_cast<float>(SearchWidth - 16),
                                                       static_cast<float>(SearchFieldTop + SearchFieldHeight));
             const float fRad = ChipRadius(SearchFieldHeight);
-            DrawCard(rt, br, fieldRect, fRad, 8, focused ? 0.45f : 0.18f, focused);
+            DrawCard(rt, br, fieldRect, fRad, 8, focused ? 0.30f : 0.18f, false);
             br->SetColor(focused ? D2D1::ColorF(1, 1, 1, 0.90f) : D2DColor(Secondary));
             DrawSvgIcon(rt, br, ButtonPath(SearchTab), D2D1::RectF(26.f, SearchFieldTop + 9.f, 46.f, SearchFieldTop + 29.f),
                         panel.canvas.factory.get(), panel.canvas.icons, 15.f, 2.f);
